@@ -1,0 +1,1148 @@
+"use client";
+
+import { type FormEvent, useCallback, useEffect, useState } from "react";
+import { createClient } from "@aws-amplifygen3/backend-client-js";
+
+type Phase = "landing" | "drill" | "result";
+type Role = "infra" | "app" | "support";
+type CommandType = "rollback" | "restart" | "scale";
+
+type SessionUser = {
+  id: string;
+  email?: string | null;
+  name?: string | null;
+};
+
+type RoomRow = {
+  id: number | string;
+  code: string;
+  scenario_id: string;
+  status: string;
+  time_scale: number | string;
+  started_at: string | null;
+  state_version: number | string;
+};
+
+type Room = Omit<RoomRow, "id" | "time_scale" | "state_version"> & {
+  id: number;
+  time_scale: number;
+  state_version: number;
+};
+
+type Player = {
+  role: Role;
+  display_name: string;
+  user_id: string | null;
+};
+
+type ClueRow = {
+  id: number | string;
+  room_id: number | string;
+  role: Role;
+  title: string;
+  body: string;
+  reveal_offset_seconds: number;
+  revealed_at: string | null;
+  shared_at: string | null;
+  shared_by: string | null;
+};
+
+type Clue = Omit<ClueRow, "id" | "room_id"> & {
+  id: number;
+  room_id: number;
+};
+
+type EventRow = {
+  seq: number | string;
+  type: string;
+  actor_role: Role;
+  payload: { clue_id?: number | string } | null;
+  created_at: string;
+};
+
+type EventLog = Omit<EventRow, "seq"> & { seq: number };
+
+type ProofState = {
+  count: number;
+  checkedAt: string;
+  rows: Array<{ id: number | string; role: string; title: string }>;
+};
+
+type LastCommand = {
+  type: CommandType;
+  key: string;
+};
+
+const DRILL_SECONDS = 60;
+const POLL_INTERVAL_MS = 1500;
+const BOT_SCHEDULE = [
+  { role: "app" as const, seconds: 15, name: "Bot App" },
+  { role: "support" as const, seconds: 30, name: "Bot Support" },
+];
+const ROLE_ORDER: Record<Role, number> = { infra: 0, app: 1, support: 2 };
+
+const cardClass =
+  "rounded-3xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6";
+const primaryButtonClass =
+  "inline-flex min-h-11 items-center justify-center rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-40";
+const secondaryButtonClass =
+  "inline-flex min-h-10 items-center justify-center rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm font-semibold text-slate-800 transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-40";
+const inputClass =
+  "w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-sm text-slate-900 outline-none transition focus:border-slate-900";
+
+let backendClient: ReturnType<typeof createClient> | null = null;
+
+function getBackend() {
+  if (!backendClient) {
+    const url = process.env.AMPLIFY_BACKEND_URL;
+    const key = process.env.AMPLIFY_BACKEND_PUBLISHABLE_KEY;
+    if (!url || !key) {
+      throw new Error(
+        "백엔드 환경변수가 없습니다. `aws amplifygen3 local run`으로 로컬 스택을 시작하세요.",
+      );
+    }
+    backendClient = createClient(url, key);
+  }
+  return backendClient;
+}
+
+function asRows<T>(data: unknown): T[] {
+  if (Array.isArray(data)) return data as T[];
+  return data == null ? [] : [data as T];
+}
+
+function firstRow<T>(data: unknown): T | null {
+  return asRows<T>(data)[0] ?? null;
+}
+
+function errorMessage(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  if (error && typeof error === "object" && "message" in error) {
+    const message = (error as { message?: unknown }).message;
+    if (typeof message === "string" && message.length > 0) return message;
+  }
+  return String(error);
+}
+
+function normalizeRoom(row: RoomRow): Room {
+  return {
+    ...row,
+    id: Number(row.id),
+    time_scale: Number(row.time_scale),
+    state_version: Number(row.state_version),
+  };
+}
+
+function normalizeClue(row: ClueRow): Clue {
+  return { ...row, id: Number(row.id), room_id: Number(row.room_id) };
+}
+
+function newIdempotencyKey(): string {
+  if (typeof crypto !== "undefined" && "randomUUID" in crypto) {
+    return crypto.randomUUID();
+  }
+  return `cmd-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
+
+function roleBadgeClass(role: Role): string {
+  if (role === "infra") return "bg-emerald-100 text-emerald-800";
+  if (role === "app") return "bg-sky-100 text-sky-800";
+  return "bg-amber-100 text-amber-800";
+}
+
+function actorLabel(
+  role: Role,
+  players: Player[],
+  sharedBy: string | null | undefined,
+  currentUserId: string | undefined,
+): string {
+  if (sharedBy?.startsWith("bot:")) {
+    return players.find((player) => player.role === role)?.display_name ?? `Bot ${role}`;
+  }
+  if (sharedBy && currentUserId && sharedBy === currentUserId) return "You";
+  return players.find((player) => player.role === role)?.display_name ?? role;
+}
+
+function formatDelay(clue: Clue): string {
+  if (!clue.shared_at || !clue.revealed_at) return "Not shared";
+  const seconds =
+    (new Date(clue.shared_at).getTime() - new Date(clue.revealed_at).getTime()) /
+    1000;
+  return `${Math.max(0, seconds).toFixed(1)}s`;
+}
+
+function eventLabel(event: EventLog): string {
+  if (event.type === "clue_shared") return "단서 공유";
+  return `${event.type} 명령`;
+}
+
+export default function SoloDrill() {
+  const [phase, setPhase] = useState<Phase>("landing");
+  const [user, setUser] = useState<SessionUser | null>(null);
+  const [authLoading, setAuthLoading] = useState(true);
+  const [authMode, setAuthMode] = useState<"signin" | "signup">("signup");
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [name, setName] = useState("");
+  const [authBusy, setAuthBusy] = useState(false);
+  const [busyStart, setBusyStart] = useState(false);
+  const [room, setRoom] = useState<Room | null>(null);
+  const [players, setPlayers] = useState<Player[]>([]);
+  const [clues, setClues] = useState<Clue[]>([]);
+  const [events, setEvents] = useState<EventLog[]>([]);
+  const [remaining, setRemaining] = useState(DRILL_SECONDS);
+  const [sharingId, setSharingId] = useState<number | null>(null);
+  const [commandBusy, setCommandBusy] = useState<CommandType | null>(null);
+  const [replicas, setReplicas] = useState(3);
+  const [lastCommand, setLastCommand] = useState<LastCommand | null>(null);
+  const [proof, setProof] = useState<ProofState | null>(null);
+  const [proofBusy, setProofBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const activeRoomId = room ? Number(room.id) : null;
+  const startedAt = room?.started_at ?? null;
+
+  useEffect(() => {
+    let cancelled = false;
+
+    async function restoreSession() {
+      try {
+        const backend = getBackend();
+        const result = await backend.auth.getSession();
+        if (result.error) throw new Error(errorMessage(result.error));
+        if (!cancelled) {
+          setUser((result.data?.session?.user as SessionUser | undefined) ?? null);
+        }
+      } catch (sessionError) {
+        if (!cancelled) setError(errorMessage(sessionError));
+      } finally {
+        if (!cancelled) setAuthLoading(false);
+      }
+    }
+
+    void restoreSession();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const loadRoomData = useCallback(async (roomId: number, runBots: boolean) => {
+    const backend = getBackend();
+
+    if (runBots) {
+      const botResult = await backend.rpc("run_solo_bot_shares", {
+        p_room_id: roomId,
+      });
+      if (botResult.error) throw new Error(errorMessage(botResult.error));
+    }
+
+    const [roomResult, playersResult, cluesResult, eventsResult] =
+      await Promise.all([
+        backend
+          .from("rooms")
+          .select("id,code,scenario_id,status,time_scale,started_at,state_version")
+          .eq("id", roomId)
+          .maybeSingle(),
+        backend
+          .from("players")
+          .select("role,display_name,user_id")
+          .eq("room_id", roomId),
+        backend
+          .from("clues")
+          .select(
+            "id,room_id,role,title,body,reveal_offset_seconds,revealed_at,shared_at,shared_by",
+          )
+          .eq("room_id", roomId)
+          .order("id"),
+        backend
+          .from("events")
+          .select("seq,type,actor_role,payload,created_at")
+          .eq("room_id", roomId)
+          .order("seq", { ascending: false })
+          .limit(8),
+      ]);
+
+    if (roomResult.error) throw new Error(errorMessage(roomResult.error));
+    if (playersResult.error) throw new Error(errorMessage(playersResult.error));
+    if (cluesResult.error) throw new Error(errorMessage(cluesResult.error));
+    if (eventsResult.error) throw new Error(errorMessage(eventsResult.error));
+
+    const nextRoom = firstRow<RoomRow>(roomResult.data);
+    if (nextRoom) setRoom(normalizeRoom(nextRoom));
+    setPlayers(asRows<Player>(playersResult.data));
+    setClues(asRows<ClueRow>(cluesResult.data).map(normalizeClue));
+    setEvents(
+      asRows<EventRow>(eventsResult.data).map((event) => ({
+        ...event,
+        seq: Number(event.seq),
+      })),
+    );
+    setError(null);
+  }, []);
+
+  useEffect(() => {
+    if (phase !== "drill" || activeRoomId === null) return;
+
+    let cancelled = false;
+
+    async function poll() {
+      try {
+        await loadRoomData(activeRoomId as number, true);
+      } catch (pollError) {
+        if (!cancelled) setError(errorMessage(pollError));
+      }
+    }
+
+    void poll();
+    const timer = window.setInterval(() => {
+      void poll();
+    }, POLL_INTERVAL_MS);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [phase, activeRoomId, loadRoomData]);
+
+  useEffect(() => {
+    if (phase !== "drill" || !startedAt) return;
+
+    const endAt = new Date(startedAt).getTime() + DRILL_SECONDS * 1000;
+    if (Number.isNaN(endAt)) return;
+
+    const tick = () => {
+      const left = Math.max(0, Math.ceil((endAt - Date.now()) / 1000));
+      setRemaining(left);
+      if (left <= 0) setPhase("result");
+    };
+
+    tick();
+    const timer = window.setInterval(tick, 250);
+    return () => window.clearInterval(timer);
+  }, [phase, startedAt]);
+
+  useEffect(() => {
+    if (phase !== "result" || activeRoomId === null) return;
+
+    let cancelled = false;
+
+    async function refreshResult() {
+      if (cancelled) return;
+      try {
+        await loadRoomData(activeRoomId as number, true);
+      } catch (resultError) {
+        if (!cancelled) setError(errorMessage(resultError));
+      }
+    }
+
+    void refreshResult();
+    const timer = window.setTimeout(() => {
+      void refreshResult();
+    }, POLL_INTERVAL_MS);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [phase, activeRoomId, loadRoomData]);
+
+  async function handleAuth(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setAuthBusy(true);
+    setError(null);
+    setNotice(null);
+
+    try {
+      const backend = getBackend();
+      const trimmedEmail = email.trim();
+      const result =
+        authMode === "signup"
+          ? await backend.auth.signUp.email({
+              email: trimmedEmail,
+              password,
+              name: name.trim() || trimmedEmail.split("@")[0],
+            })
+          : await backend.auth.signIn.email({
+              email: trimmedEmail,
+              password,
+            });
+
+      if (result.error) throw new Error(errorMessage(result.error));
+
+      const sessionResult = await backend.auth.getSession();
+      if (sessionResult.error) {
+        throw new Error(errorMessage(sessionResult.error));
+      }
+
+      const sessionUser =
+        (sessionResult.data?.session?.user as SessionUser | undefined) ?? null;
+
+      if (!sessionUser) {
+        setAuthMode("signin");
+        setNotice("가입 요청이 완료되었습니다. 이메일 인증 후 로그인하세요.");
+        return;
+      }
+
+      setUser(sessionUser);
+      setPassword("");
+      setNotice(authMode === "signup" ? "가입 및 로그인 완료" : "로그인 완료");
+    } catch (authError) {
+      setError(errorMessage(authError));
+    } finally {
+      setAuthBusy(false);
+    }
+  }
+
+  async function startSolo() {
+    setBusyStart(true);
+    setError(null);
+    setNotice(null);
+
+    try {
+      const backend = getBackend();
+      let currentUser = user;
+
+      if (!currentUser) {
+        const sessionResult = await backend.auth.getSession();
+        if (sessionResult.error) {
+          throw new Error(errorMessage(sessionResult.error));
+        }
+        currentUser =
+          (sessionResult.data?.session?.user as SessionUser | undefined) ?? null;
+        setUser(currentUser);
+      }
+
+      if (!currentUser) throw new Error("로그인 후 드릴을 시작할 수 있습니다.");
+
+      const result = await backend.rpc("create_solo_room", {
+        p_user_id: currentUser.id,
+      });
+      if (result.error) throw new Error(errorMessage(result.error));
+
+      const createdRoom = firstRow<RoomRow>(result.data);
+      if (!createdRoom) throw new Error("솔로 방을 만들지 못했습니다.");
+
+      const nextRoom = normalizeRoom(createdRoom);
+      setRoom(nextRoom);
+      setPlayers([]);
+      setClues([]);
+      setEvents([]);
+      setProof(null);
+      setLastCommand(null);
+      setRemaining(DRILL_SECONDS);
+      setPhase("drill");
+      await loadRoomData(nextRoom.id, false);
+    } catch (startError) {
+      setError(errorMessage(startError));
+    } finally {
+      setBusyStart(false);
+    }
+  }
+
+  async function signOut() {
+    try {
+      await getBackend().auth.signOut();
+    } catch (signOutError) {
+      setError(errorMessage(signOutError));
+    } finally {
+      setUser(null);
+      resetToLanding();
+    }
+  }
+
+  function resetToLanding() {
+    setPhase("landing");
+    setRoom(null);
+    setPlayers([]);
+    setClues([]);
+    setEvents([]);
+    setRemaining(DRILL_SECONDS);
+    setProof(null);
+    setLastCommand(null);
+    setError(null);
+    setNotice(null);
+  }
+
+  async function shareClue(clueId: number) {
+    if (activeRoomId === null) return;
+    setSharingId(clueId);
+    setError(null);
+
+    try {
+      const backend = getBackend();
+      const result = await backend.rpc("share_clue", { p_clue_id: clueId });
+      if (result.error) throw new Error(errorMessage(result.error));
+      await loadRoomData(activeRoomId, true);
+    } catch (shareError) {
+      setError(errorMessage(shareError));
+    } finally {
+      setSharingId(null);
+    }
+  }
+
+  async function sendCommand(type: CommandType) {
+    if (activeRoomId === null) return;
+
+    if (
+      type === "scale" &&
+      (!Number.isInteger(replicas) || replicas < 1 || replicas > 10)
+    ) {
+      setError("scale replicas는 1~10 사이 정수여야 합니다.");
+      return;
+    }
+
+    setCommandBusy(type);
+    setError(null);
+
+    try {
+      const backend = getBackend();
+      const idempotencyKey = newIdempotencyKey();
+      const payload = type === "scale" ? { replicas } : {};
+      const result = await backend.rpc("submit_command", {
+        p_room_id: activeRoomId,
+        p_type: type,
+        p_idempotency_key: idempotencyKey,
+        p_payload: payload,
+      });
+      if (result.error) throw new Error(errorMessage(result.error));
+      setLastCommand({ type, key: idempotencyKey });
+      await loadRoomData(activeRoomId, true);
+    } catch (commandError) {
+      setError(errorMessage(commandError));
+    } finally {
+      setCommandBusy(null);
+    }
+  }
+
+  async function checkRlsProof() {
+    if (activeRoomId === null) return;
+    setProofBusy(true);
+    setError(null);
+
+    try {
+      const backend = getBackend();
+      const result = await backend
+        .from("clues")
+        .select("id,role,title")
+        .eq("room_id", activeRoomId)
+        .neq("role", "infra")
+        .is("shared_at", null);
+      if (result.error) throw new Error(errorMessage(result.error));
+
+      const rows = asRows<{ id: number | string; role: string; title: string }>(
+        result.data,
+      );
+      setProof({
+        count: rows.length,
+        checkedAt: new Date().toLocaleTimeString("ko-KR"),
+        rows,
+      });
+    } catch (proofError) {
+      setError(errorMessage(proofError));
+    } finally {
+      setProofBusy(false);
+    }
+  }
+
+  const ownClues = clues
+    .filter((clue) => clue.role === "infra")
+    .sort((a, b) => a.id - b.id);
+  const botClues = clues
+    .filter((clue) => clue.role !== "infra" && clue.shared_at)
+    .sort(
+      (a, b) =>
+        ROLE_ORDER[a.role] - ROLE_ORDER[b.role] || a.id - b.id,
+    );
+  const resultClues = [...clues].sort(
+    (a, b) => ROLE_ORDER[a.role] - ROLE_ORDER[b.role] || a.id - b.id,
+  );
+
+  return (
+    <main className="min-h-screen bg-slate-50 px-4 py-6 text-slate-900 sm:px-6 sm:py-10">
+      <div className="mx-auto w-full max-w-5xl space-y-6">
+        <header className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <p className="text-xs font-semibold uppercase tracking-[0.24em] text-slate-500">
+              FogDrill
+            </p>
+            <h1 className="text-2xl font-bold tracking-tight sm:text-3xl">
+              Solo incident drill
+            </h1>
+          </div>
+          {user ? (
+            <div className="flex max-w-full flex-wrap items-center gap-2 rounded-full border border-slate-200 bg-white px-3 py-2 text-xs text-slate-600">
+              <span className="max-w-[220px] truncate">{user.email ?? user.id}</span>
+              <button
+                type="button"
+                onClick={() => void signOut()}
+                className="rounded-full px-2 py-1 font-semibold text-slate-900 hover:bg-slate-100"
+              >
+                로그아웃
+              </button>
+            </div>
+          ) : null}
+        </header>
+
+        {error ? (
+          <div
+            role="alert"
+            className="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800"
+          >
+            {error}
+          </div>
+        ) : null}
+
+        {notice ? (
+          <div className="rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800">
+            {notice}
+          </div>
+        ) : null}
+
+        {phase === "landing" ? (
+          <section className={cardClass}>
+            <div className="grid gap-8 md:grid-cols-[1.15fr_0.85fr]">
+              <div className="flex flex-col justify-center">
+                <span className="w-fit rounded-full bg-slate-900 px-3 py-1 text-xs font-semibold uppercase tracking-[0.18em] text-white">
+                  60s · solo · RLS
+                </span>
+                <h2 className="mt-4 text-3xl font-bold tracking-tight sm:text-4xl">
+                  60초 솔로 드릴
+                </h2>
+                <p className="mt-3 max-w-xl text-base leading-7 text-slate-600">
+                  인프라 담당자로서 공개된 단서를 팀에 공유하고, 봇의 공유와 명령
+                  이벤트를 지켜보세요. 모든 데이터는 RLS가 적용된 Data API로만
+                  읽고 씁니다.
+                </p>
+                <ul className="mt-5 space-y-2 text-sm text-slate-600">
+                  <li>내 역할은 infra이며, 공개된 단서만 볼 수 있습니다.</li>
+                  <li>app 봇은 15초, support 봇은 30초에 서버에서 단서를 공유합니다.</li>
+                  <li>rollback, restart, scale 명령은 idempotency key와 함께 제출됩니다.</li>
+                </ul>
+                <button
+                  type="button"
+                  onClick={() => void startSolo()}
+                  disabled={!user || busyStart || authLoading}
+                  className={`${primaryButtonClass} mt-6 w-full sm:w-fit`}
+                >
+                  {busyStart ? "솔로 방 생성 중..." : "60초 솔로 드릴 시작"}
+                </button>
+                {!user && !authLoading ? (
+                  <p className="mt-3 text-sm text-slate-500">
+                    로그인 또는 회원가입 후 시작할 수 있습니다.
+                  </p>
+                ) : null}
+              </div>
+
+              <div className="rounded-2xl bg-slate-100 p-4 sm:p-5">
+                {authLoading ? (
+                  <p className="text-sm text-slate-600">세션 확인 중...</p>
+                ) : user ? (
+                  <div className="space-y-3">
+                    <p className="text-sm font-semibold text-slate-900">
+                      로그인됨
+                    </p>
+                    <p className="break-all text-sm text-slate-600">
+                      {user.email ?? user.id}
+                    </p>
+                    <p className="text-sm text-slate-600">
+                      역할: <span className="font-semibold text-slate-900">infra</span>
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => void startSolo()}
+                      disabled={busyStart}
+                      className={`${secondaryButtonClass} w-full`}
+                    >
+                      새 솔로 방 만들기
+                    </button>
+                  </div>
+                ) : (
+                  <form onSubmit={handleAuth} className="space-y-3">
+                    <div className="grid grid-cols-2 rounded-xl bg-white p-1 text-sm font-semibold">
+                      <button
+                        type="button"
+                        onClick={() => setAuthMode("signin")}
+                        className={`rounded-lg px-3 py-2 ${
+                          authMode === "signin"
+                            ? "bg-slate-900 text-white"
+                            : "text-slate-600"
+                        }`}
+                      >
+                        로그인
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setAuthMode("signup")}
+                        className={`rounded-lg px-3 py-2 ${
+                          authMode === "signup"
+                            ? "bg-slate-900 text-white"
+                            : "text-slate-600"
+                        }`}
+                      >
+                        회원가입
+                      </button>
+                    </div>
+
+                    {authMode === "signup" ? (
+                      <label className="block text-sm font-medium text-slate-700">
+                        이름
+                        <input
+                          type="text"
+                          value={name}
+                          onChange={(event) => setName(event.target.value)}
+                          autoComplete="name"
+                          placeholder="Solo Player"
+                          className={`${inputClass} mt-1`}
+                        />
+                      </label>
+                    ) : null}
+
+                    <label className="block text-sm font-medium text-slate-700">
+                      이메일
+                      <input
+                        type="email"
+                        required
+                        value={email}
+                        onChange={(event) => setEmail(event.target.value)}
+                        autoComplete="email"
+                        placeholder="you@example.com"
+                        className={`${inputClass} mt-1`}
+                      />
+                    </label>
+
+                    <label className="block text-sm font-medium text-slate-700">
+                      비밀번호
+                      <input
+                        type="password"
+                        required
+                        minLength={8}
+                        value={password}
+                        onChange={(event) => setPassword(event.target.value)}
+                        autoComplete={
+                          authMode === "signup"
+                            ? "new-password"
+                            : "current-password"
+                        }
+                        placeholder="8자 이상"
+                        className={`${inputClass} mt-1`}
+                      />
+                    </label>
+
+                    <button
+                      type="submit"
+                      disabled={authBusy}
+                      className={`${primaryButtonClass} w-full`}
+                    >
+                      {authBusy
+                        ? "처리 중..."
+                        : authMode === "signup"
+                          ? "회원가입"
+                          : "로그인"}
+                    </button>
+                  </form>
+                )}
+              </div>
+            </div>
+          </section>
+        ) : null}
+
+        {phase === "drill" && room ? (
+          <section className="space-y-4">
+            <div className="grid gap-4 md:grid-cols-[1.15fr_0.85fr]">
+              <div className="rounded-3xl bg-slate-900 p-5 text-white shadow-sm sm:p-6">
+                <p className="text-sm font-medium text-slate-300">남은 시간</p>
+                <div
+                  aria-live="polite"
+                  className="mt-1 text-6xl font-bold tabular-nums tracking-tight sm:text-7xl"
+                >
+                  {remaining}s
+                </div>
+                <div className="mt-4 flex flex-wrap gap-2 text-xs font-semibold">
+                  <span className="rounded-full bg-emerald-400/20 px-3 py-1 text-emerald-200">
+                    내 역할 · infra
+                  </span>
+                  <span className="rounded-full bg-white/10 px-3 py-1 text-slate-200">
+                    {room.code}
+                  </span>
+                  <span className="rounded-full bg-white/10 px-3 py-1 text-slate-200">
+                    {room.status}
+                  </span>
+                  <span className="rounded-full bg-white/10 px-3 py-1 text-slate-200">
+                    {room.time_scale}x clue clock
+                  </span>
+                </div>
+              </div>
+
+              <div className={cardClass}>
+                <h3 className="text-base font-semibold">명령 제출</h3>
+                <p className="mt-1 text-sm text-slate-600">
+                  각 제출마다 새 idempotency key를 생성합니다.
+                </p>
+                <div className="mt-4 grid gap-2 sm:grid-cols-3 md:grid-cols-1">
+                  <button
+                    type="button"
+                    onClick={() => void sendCommand("rollback")}
+                    disabled={commandBusy !== null}
+                    className={secondaryButtonClass}
+                  >
+                    {commandBusy === "rollback" ? "제출 중..." : "rollback"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void sendCommand("restart")}
+                    disabled={commandBusy !== null}
+                    className={secondaryButtonClass}
+                  >
+                    {commandBusy === "restart" ? "제출 중..." : "restart"}
+                  </button>
+                  <div className="flex min-w-0 gap-2">
+                    <label className="sr-only" htmlFor="replicas">
+                      replicas
+                    </label>
+                    <div className="w-20 shrink-0">
+                      <input
+                        id="replicas"
+                        type="number"
+                        min={1}
+                        max={10}
+                        value={replicas}
+                        onChange={(event) => setReplicas(Number(event.target.value))}
+                        className={inputClass}
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void sendCommand("scale")}
+                      disabled={commandBusy !== null}
+                      className={`${secondaryButtonClass} min-w-0 flex-1`}
+                    >
+                      {commandBusy === "scale" ? "제출 중..." : "scale"}
+                    </button>
+                  </div>
+                </div>
+                {lastCommand ? (
+                  <p className="mt-3 break-all rounded-xl bg-slate-50 px-3 py-2 text-xs text-slate-500">
+                    마지막 {lastCommand.type} key: {lastCommand.key}
+                  </p>
+                ) : null}
+              </div>
+            </div>
+
+            <div className="grid gap-4 md:grid-cols-[1.2fr_0.8fr]">
+              <section className={cardClass}>
+                <div className="flex items-end justify-between gap-3">
+                  <div>
+                    <h3 className="text-base font-semibold">내 단서</h3>
+                    <p className="mt-1 text-sm text-slate-600">
+                      infra 역할로 공개된 단서만 표시됩니다.
+                    </p>
+                  </div>
+                  <span className="rounded-full bg-emerald-100 px-3 py-1 text-xs font-semibold text-emerald-800">
+                    {ownClues.length}개 공개
+                  </span>
+                </div>
+
+                <div className="mt-4 space-y-3">
+                  {ownClues.length === 0 ? (
+                    <p className="rounded-2xl border border-dashed border-slate-300 p-4 text-sm text-slate-500">
+                      아직 공개된 내 단서가 없습니다.
+                    </p>
+                  ) : (
+                    ownClues.map((clue) => (
+                      <article
+                        key={clue.id}
+                        className="rounded-2xl border border-slate-200 p-4"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span
+                            className={`rounded-full px-2.5 py-1 text-xs font-semibold ${roleBadgeClass(
+                              clue.role,
+                            )}`}
+                          >
+                            {clue.role}
+                          </span>
+                          <span className="text-xs text-slate-500">
+                            공개 {clue.revealed_at ? new Date(clue.revealed_at).toLocaleTimeString("ko-KR") : "-"}
+                          </span>
+                        </div>
+                        <h4 className="mt-3 font-semibold">{clue.title}</h4>
+                        <p className="mt-1 text-sm leading-6 text-slate-600">
+                          {clue.body}
+                        </p>
+                        <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-xs text-slate-500">
+                            {clue.shared_at
+                              ? `공유됨 · ${actorLabel(
+                                  clue.role,
+                                  players,
+                                  clue.shared_by,
+                                  user?.id,
+                                )}`
+                              : "아직 공유되지 않음"}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => void shareClue(clue.id)}
+                            disabled={sharingId !== null || clue.shared_at !== null}
+                            className={secondaryButtonClass}
+                          >
+                            {sharingId === clue.id
+                              ? "공유 중..."
+                              : clue.shared_at
+                                ? "공유 완료"
+                                : "팀에 공유"}
+                          </button>
+                        </div>
+                      </article>
+                    ))
+                  )}
+                </div>
+              </section>
+
+              <div className="space-y-4">
+                <section className={cardClass}>
+                  <h3 className="text-base font-semibold">공유된 봇 단서</h3>
+                  <p className="mt-1 text-sm text-slate-600">
+                    서버 RPC가 실제로 공유한 단서만 보입니다.
+                  </p>
+                  <div className="mt-4 space-y-3">
+                    {botClues.length === 0 ? (
+                      <div className="rounded-2xl border border-dashed border-slate-300 p-4 text-sm text-slate-500">
+                        <p>아직 공유된 봇 단서가 없습니다.</p>
+                        <p className="mt-2 text-xs">
+                          {BOT_SCHEDULE.map(
+                            (bot) => `${bot.name} ${bot.seconds}s`,
+                          ).join(" · ")}
+                        </p>
+                      </div>
+                    ) : (
+                      botClues.map((clue) => (
+                        <article
+                          key={clue.id}
+                          className="rounded-2xl border border-slate-200 p-4"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span
+                              className={`rounded-full px-2.5 py-1 text-xs font-semibold ${roleBadgeClass(
+                                clue.role,
+                              )}`}
+                            >
+                              {clue.role}
+                            </span>
+                            <span className="text-xs text-slate-500">
+                              {actorLabel(
+                                clue.role,
+                                players,
+                                clue.shared_by,
+                                user?.id,
+                              )}
+                            </span>
+                          </div>
+                          <h4 className="mt-3 font-semibold">{clue.title}</h4>
+                          <p className="mt-1 text-sm leading-6 text-slate-600">
+                            {clue.body}
+                          </p>
+                        </article>
+                      ))
+                    )}
+                  </div>
+                </section>
+
+                <section className={cardClass}>
+                  <h3 className="text-base font-semibold">이벤트</h3>
+                  <div className="mt-3 space-y-2">
+                    {events.length === 0 ? (
+                      <p className="text-sm text-slate-500">
+                        아직 이벤트가 없습니다.
+                      </p>
+                    ) : (
+                      events.map((event) => (
+                        <div
+                          key={event.seq}
+                          className="flex items-start justify-between gap-3 rounded-xl bg-slate-50 px-3 py-2 text-xs"
+                        >
+                          <div>
+                            <p className="font-semibold text-slate-800">
+                              #{event.seq} {eventLabel(event)}
+                            </p>
+                            <p className="mt-0.5 text-slate-500">
+                              {actorLabel(
+                                event.actor_role,
+                                players,
+                                event.actor_role === "infra" ? user?.id : null,
+                                user?.id,
+                              )}
+                            </p>
+                          </div>
+                          <time className="shrink-0 text-slate-500">
+                            {new Date(event.created_at).toLocaleTimeString("ko-KR")}
+                          </time>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </section>
+              </div>
+            </div>
+          </section>
+        ) : null}
+
+        {phase === "result" && room ? (
+          <section className="space-y-4">
+            <div className={cardClass}>
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <p className="text-xs font-semibold uppercase tracking-[0.2em] text-slate-500">
+                    Drill complete
+                  </p>
+                  <h2 className="mt-1 text-2xl font-bold sm:text-3xl">
+                    60초 드릴 결과
+                  </h2>
+                  <p className="mt-2 text-sm text-slate-600">
+                    {room.code} · state version {room.state_version}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={resetToLanding}
+                  className={primaryButtonClass}
+                >
+                  다시 시작
+                </button>
+              </div>
+
+              <div className="mt-6 space-y-3">
+                {resultClues.length === 0 ? (
+                  <p className="text-sm text-slate-500">
+                    결과로 표시할 단서가 없습니다.
+                  </p>
+                ) : (
+                  resultClues.map((clue) => (
+                    <article
+                      key={clue.id}
+                      className="grid gap-3 rounded-2xl border border-slate-200 p-4 sm:grid-cols-[1fr_auto]"
+                    >
+                      <div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span
+                            className={`rounded-full px-2.5 py-1 text-xs font-semibold ${roleBadgeClass(
+                              clue.role,
+                            )}`}
+                          >
+                            {clue.role}
+                          </span>
+                          <h3 className="font-semibold">{clue.title}</h3>
+                        </div>
+                        <p className="mt-2 text-sm text-slate-600">{clue.body}</p>
+                        <p className="mt-2 text-xs text-slate-500">
+                          공개{" "}
+                          {clue.revealed_at
+                            ? new Date(clue.revealed_at).toLocaleTimeString("ko-KR")
+                            : "-"}
+                          {clue.shared_at
+                            ? ` · 공유 ${new Date(clue.shared_at).toLocaleTimeString("ko-KR")}`
+                            : ""}
+                        </p>
+                      </div>
+                      <div className="rounded-xl bg-slate-50 px-4 py-3 text-left sm:text-right">
+                        <p className="text-xs font-medium text-slate-500">
+                          공유 지연
+                        </p>
+                        <p className="mt-1 text-lg font-bold tabular-nums">
+                          {formatDelay(clue)}
+                        </p>
+                        <p className="mt-1 text-xs text-slate-500">
+                          {clue.shared_at
+                            ? actorLabel(clue.role, players, clue.shared_by, user?.id)
+                            : "shared_at 없음"}
+                        </p>
+                      </div>
+                    </article>
+                  ))
+                )}
+              </div>
+
+              <p className="mt-4 text-xs leading-5 text-slate-500">
+                RLS로 볼 수 있는 단서만 표시됩니다. 다른 역할의 미공유 단서는
+                결과에도 포함되지 않습니다.
+              </p>
+            </div>
+
+            <div className="grid gap-4 md:grid-cols-2">
+              <section className={cardClass}>
+                <h3 className="text-base font-semibold">RLS 증명 패널</h3>
+                <p className="mt-1 text-sm leading-6 text-slate-600">
+                  같은 방의 다른 역할이 아직 공유하지 않은 단서를 Data API로
+                  조회합니다. RLS가 숨기면 0행이어야 합니다.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => void checkRlsProof()}
+                  disabled={proofBusy}
+                  className={`${primaryButtonClass} mt-4 w-full sm:w-auto`}
+                >
+                  {proofBusy ? "조회 중..." : "다른 역할 미공유 단서 조회"}
+                </button>
+
+                {proof ? (
+                  <div
+                    className={`mt-4 rounded-2xl border px-4 py-3 text-sm ${
+                      proof.count === 0
+                        ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                        : "border-rose-200 bg-rose-50 text-rose-800"
+                    }`}
+                  >
+                    <p className="font-semibold">
+                      {proof.count} rows · {proof.checkedAt}
+                    </p>
+                    <p className="mt-1 text-xs opacity-80">
+                      query: role != infra AND shared_at IS NULL
+                    </p>
+                    {proof.count > 0 ? (
+                      <ul className="mt-2 space-y-1 text-xs">
+                        {proof.rows.map((row) => (
+                          <li key={row.id}>
+                            {row.role}: {row.title}
+                          </li>
+                        ))}
+                      </ul>
+                    ) : null}
+                  </div>
+                ) : null}
+              </section>
+
+              <section className={cardClass}>
+                <h3 className="text-base font-semibold">세션 요약</h3>
+                <dl className="mt-4 grid grid-cols-2 gap-3 text-sm">
+                  <div className="rounded-xl bg-slate-50 p-3">
+                    <dt className="text-xs text-slate-500">방 코드</dt>
+                    <dd className="mt-1 font-semibold">{room.code}</dd>
+                  </div>
+                  <div className="rounded-xl bg-slate-50 p-3">
+                    <dt className="text-xs text-slate-500">공유된 단서</dt>
+                    <dd className="mt-1 font-semibold">
+                      {clues.filter((clue) => clue.shared_at).length}
+                    </dd>
+                  </div>
+                  <div className="rounded-xl bg-slate-50 p-3">
+                    <dt className="text-xs text-slate-500">이벤트</dt>
+                    <dd className="mt-1 font-semibold">{events.length}</dd>
+                  </div>
+                  <div className="rounded-xl bg-slate-50 p-3">
+                    <dt className="text-xs text-slate-500">내 역할</dt>
+                    <dd className="mt-1 font-semibold">infra</dd>
+                  </div>
+                </dl>
+                <p className="mt-4 text-xs leading-5 text-slate-500">
+                  봇 공유는 서버 RPC가 실제 DB에 기록한 결과이며, 클라이언트
+                  타이머로 표시만 하지 않습니다.
+                </p>
+              </section>
+            </div>
+          </section>
+        ) : null}
+      </div>
+    </main>
+  );
+}

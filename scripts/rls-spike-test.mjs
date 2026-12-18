@@ -538,6 +538,64 @@ testCase('positive', 'solo room: create_solo_room seeds players, clues, and scal
   expectSet(await visibleClueTitles(userClients.e, clue.soloRoomId), ['Solo Infra 1'], 'E solo visible clues')
 })
 
+testCase('positive', 'solo room: run_solo_bot_shares shares due bot clues once and emits events', async () => {
+  const clueData = await ok(
+    admin.from('clues').select('id,role,title,reveal_offset_seconds,shared_at,shared_by').eq('room_id', clue.soloRoomId),
+    'admin solo bot clues select',
+  )
+  const botClues = rows(clueData).filter((c) => c.role !== 'infra')
+  const dueBotClues = botClues.filter((c) => Number(c.reveal_offset_seconds) === 0)
+  if (dueBotClues.length !== 2) throw new Error(`due bot clues -> ${JSON.stringify(dueBotClues)}`)
+
+  await ok(
+    admin.from('rooms').update({ started_at: new Date(Date.now() - 31_000).toISOString() }).eq('id', clue.soloRoomId).select('id'),
+    'admin solo room rewind',
+  )
+
+  const first = rows(await ok(
+    userClients.e.client.rpc('run_solo_bot_shares', { p_room_id: clue.soloRoomId }),
+    'E run_solo_bot_shares first',
+  ))
+  if (first.length !== 2) throw new Error(`bot share count -> ${first.length}`)
+  const byRole = Object.fromEntries(first.map((c) => [c.role, c]))
+  if (byRole.app?.shared_by !== 'bot:app' || byRole.support?.shared_by !== 'bot:support') {
+    throw new Error(`bot shared_by -> ${JSON.stringify(first)}`)
+  }
+
+  const firstEvents = await eventSeqList(admin, clue.soloRoomId)
+  if (firstEvents.length !== 2) throw new Error(`bot event count -> ${firstEvents.length}`)
+  expectSet(firstEvents.map((e) => e.actor_role), ['app', 'support'], 'bot event actors')
+  if (firstEvents.some((e) => e.type !== 'clue_shared')) throw new Error('bot event type mismatch')
+
+  const second = rows(await ok(
+    userClients.e.client.rpc('run_solo_bot_shares', { p_room_id: clue.soloRoomId }),
+    'E run_solo_bot_shares replay',
+  ))
+  if (second.length !== 0) throw new Error(`bot replay shared again -> ${JSON.stringify(second)}`)
+  if ((await eventSeqList(admin, clue.soloRoomId)).length !== 2) throw new Error('bot replay inserted an event')
+
+  const visible = await visibleClueTitles(userClients.e, clue.soloRoomId)
+  expectSet(visible, ['Solo Infra 1', 'Solo App 1', 'Solo Support 1'], 'E after bot shares')
+})
+
+testCase('negative', 'solo room: run_solo_bot_shares rejects outsiders and anon', async () => {
+  await expectError(
+    userClients.d.client.rpc('run_solo_bot_shares', { p_room_id: clue.soloRoomId }),
+    'D run_solo_bot_shares',
+  )
+  await expectError(
+    anon.rpc('run_solo_bot_shares', { p_room_id: clue.soloRoomId }),
+    'anon run_solo_bot_shares',
+  )
+})
+
+testCase('negative', 'solo room: run_solo_bot_shares rejects non-solo rooms', async () => {
+  await expectError(
+    userClients.a.client.rpc('run_solo_bot_shares', { p_room_id: clue.roomId }),
+    'A run_solo_bot_shares non-solo',
+  )
+})
+
 console.log(`Backend: ${url} (${localMode ? 'local' : 'deployed'})`)
 console.log(`Case manifest: ${cases.filter((c) => c.kind === 'positive').length} positive, ${cases.filter((c) => c.kind === 'negative').length} negative`)
 for (const c of cases) console.log(`  [${c.kind}] ${c.name}`)

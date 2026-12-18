@@ -28,6 +28,8 @@
 | 2026-12-18 | `aws amplifygen3 local migration apply` (첫 migration) | `applied: 1`, `skipped: 0`, `total: 1`, `not_in_folder: []`. |
 | 2026-12-18 | `aws amplifygen3 local migration create --description "add command idempotency payload guard clue events and solo room seed"` | 생성 파일: `migrations/20261218184834_add_command_idempotency_payload_guard_clue_events_and_solo_room_seed.sql`. 기존 migration 파일은 수정하지 않음. |
 | 2026-12-18 | `aws amplifygen3 local migration apply` (새 migration 추가 후) | `applied: 1`, `skipped: 1`, `total: 2`, `not_in_folder: []`. |
+| 2026-12-18 | `aws amplifygen3 local migration create --description "add solo bot share rpc"` | 생성 파일: `migrations/20261218191820_add_solo_bot_share_rpc.sql`. 기존 migration 파일은 수정하지 않음. |
+| 2026-12-18 | `nohup aws amplifygen3 local run > /tmp/fogdrill-local-run.log 2>&1 &` (새 migration 추가 후) | `Applied 1 pending migration`, `migrations_applied: 1`; backend/gateway/db/auth healthy, Next.js dev server ready at `http://localhost:3000`. |
 | 2026-12-18 | `aws amplifygen3 local db lint --level warning --schema public,private --output json` | `[]` (finding 없음). |
 | 2026-12-18 | `aws amplifygen3 local db lint --level performance --schema public,private --output json` | `[]` (finding 없음). |
 
@@ -37,6 +39,7 @@
 - `submit_command(p_room_id, p_type, p_idempotency_key, p_payload)`: `rooms.status = 'running'` 검사, 같은 방·같은 key 재전송 시 기존 event 반환, command별 payload key whitelist (`scale`: `replicas`만, `rollback`/`restart`: 빈 payload만).
 - `share_clue`: 최초 공유 성공 시 방 잠금/seq 규칙으로 `type='clue_shared'`, `payload={"clue_id": <id>}` event 추가. 단서 제목/본문은 payload에 넣지 않음.
 - `create_solo_room(p_user_id)`: authenticated 사용자 본인만 호출 가능, 방(`status='running'`, `time_scale=8`), 사람 1명(`infra`) + 봇 2명(`user_id NULL`, `app`/`support`), 단서 6개와 `revealed_at = started_at + (reveal_offset_seconds / 8)` 계산. 봇 저장을 위해 `players.user_id` nullable로 변경.
+- `run_solo_bot_shares(p_room_id)`: authenticated 방 멤버만 호출 가능하고 solo 방에만 허용. 방 행을 잠근 뒤 `started_at` 기준 app 15초/support 30초가 지난 공개 봇 단서를 실제로 `shared_at`/`shared_by='bot:<role>'`로 갱신하고 `clue_shared` event를 기록함. 재호출 시 이미 공유된 단서는 건너뛰어 idempotent함.
 
 ### Data API RLS / RPC 테스트
 
@@ -45,6 +48,7 @@
 | 2026-12-18 | `node --check scripts/rls-spike-test.mjs` | syntax 오류 없음. |
 | 2026-12-18 | `node scripts/rls-spike-test.mjs` (초기 RLS spike) | case manifest: 11 positive + 14 negative. Data API 실행 결과 **25/25 passed**. |
 | 2026-12-18 | `node scripts/rls-spike-test.mjs` (idempotency/payload/clue_shared/solo 확장 후) | case manifest: 14 positive + 17 negative. Data API 실행 결과 **31/31 passed**. 상태 검사, idempotency 재전송, command별 payload whitelist, `clue_shared` event, `create_solo_room` 권한/시드/공개 시간 계산을 실제 로컬 Data API로 확인. |
+| 2026-12-18 | `node scripts/rls-spike-test.mjs` (solo bot share RPC 추가 후) | case manifest: 15 positive + 19 negative. Data API 실행 결과 **34/34 passed**. `run_solo_bot_shares`가 15초/30초 기준으로 봇 단서를 실제 공유하고 event를 한 번만 기록하며 outsider/anon/non-solo 방 호출을 거부하는 것을 확인. |
 | 2026-12-18 | `aws amplifygen3 local db query "select (select count(*) from public.rooms) as rooms, (select count(*) from public.players) as players, (select count(*) from public.clues) as clues, (select count(*) from public.events) as events, (select count(*) from auth.\"user\") as auth_users" --output json` | 테스트 정리 후 `rooms=0, players=0, clues=0, events=0, auth_users=0`. |
 | 2026-12-18 | `aws amplifygen3 local db query "select relname, relrowsecurity from pg_class where relnamespace = 'public'::regnamespace and relname in ('rooms','players','clues','events') order by relname" --output json` | `rooms`, `players`, `clues`, `events` 모두 `relrowsecurity: true`. |
 | 2026-12-18 | `npm run lint` | eslint finding 없음, exit 0. |
@@ -55,7 +59,7 @@
 
 ### 검증한 테스트 케이스 목록
 
-**Positive (14)**
+**Positive (15)**
 
 1. rooms: 방 멤버는 자기 방을 SELECT할 수 있다.
 2. players: 같은 방 멤버는 서로의 players 행을 SELECT할 수 있다.
@@ -71,8 +75,9 @@
 12. events: 동시 명령 6개가 방 행 잠금으로 직렬화되어 seq가 중복 없이 연속되고 `state_version`이 정확히 증가한다.
 13. events: 방 멤버는 해당 방의 event 로그를 SELECT할 수 있다.
 14. solo room: `create_solo_room`은 `time_scale=8`, 사람 1명 + 봇 2명, 단서 6개와 `revealed_at`을 시드한다.
+15. solo room: `run_solo_bot_shares`는 기한이 지난 app/support 봇 단서를 한 번만 실제 공유하고 `clue_shared` event를 기록한다.
 
-**Negative (17)**
+**Negative (19)**
 
 1. rooms: 다른 방의 outsider는 해당 방을 SELECT할 수 없다 (`[]`).
 2. players: outsider는 다른 방 players를 SELECT할 수 없다 (`[]`).
@@ -91,9 +96,22 @@
 15. events: 클라이언트의 직접 events INSERT/UPDATE/DELETE는 거부된다.
 16. defense in depth: admin/service_role 경로에서도 trigger가 players.role 변경, clues 공유 필드 위조, events UPDATE를 차단한다.
 17. solo room: `create_solo_room`은 다른 사용자 id 또는 signed-out 호출을 거부한다.
+18. solo room: `run_solo_bot_shares`는 outsider 및 anon 호출을 거부한다.
+19. solo room: `run_solo_bot_shares`는 solo가 아닌 방 호출을 거부한다.
+
+### 솔로 모드 UI 로컬 E2E
+
+| 날짜 | 명령 | 실제 확인 결과 |
+|---|---|---|
+| 2026-12-18 | `npm run lint` | eslint finding 없음, exit 0. |
+| 2026-12-18 | `npm run build` | Next.js production build 성공, TypeScript 통과, `/` static prerender 확인. |
+| 2026-12-18 | Playwright headless Chromium으로 `http://localhost:3000` 솔로 1판 실행 (일회성 `/tmp/opencode/solo-ui-check.mjs`) | 회원가입/로그인 후 `60초 솔로 드릴 시작`, 내 단서 `팀에 공유`, rollback/restart/scale 명령 제출(idempotency key 생성), app 봇 15초/support 봇 30초 서버 공유 표시, 60초 후 결과 화면에서 공유 지연 및 `Not shared` 표시, RLS 증명 패널 `0 rows` 확인. 390px 모바일 viewport에서 가로 overflow 없음, console/page error 없음. |
+| 2026-12-18 | `aws amplifygen3 local backend user delete --email <ui-test-email> --yes` 및 테스트 방 삭제 후 DB count 재확인 | UI E2E 테스트 사용자/방 정리 후 `rooms=0, players=0, clues=0, events=0, auth_users=0`. |
+| 2026-12-18 | `aws amplifygen3 local stop` / `aws amplifygen3 local status` | frontend dev server 중지, `local: exited`, `services: not running`, `mail: not running`. |
 
 ## 3. 실행하지 않았거나 검증하지 않은 것
 
 - `aws amplifygen3 deploy` 재시도 및 production 배포: 실행하지 않음.
 - AWS Support case 생성: Support API가 `SubscriptionRequiredException`으로 차단되어 실행/검증하지 않음. 사용자가 언급한 Support case `179761689900151`의 생성/상태는 이 문서에서 검증하지 않음.
 - 배포된 backend에 대한 `scripts/rls-spike-test.mjs` 실행: 실행하지 않음.
+- 배포된 환경에서의 솔로 모드 UI E2E: 실행하지 않음. 로컬 스택에서만 확인함.
