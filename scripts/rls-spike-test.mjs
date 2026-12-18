@@ -1,0 +1,504 @@
+#!/usr/bin/env node
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { createClient } from '@aws-amplifygen3/backend-client-js'
+import { createServerAdmin } from '@aws-amplifygen3/auth-js/server'
+import { fromNodeProviderChain } from '@aws-sdk/credential-providers'
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+let localConfig = null
+try {
+  localConfig = JSON.parse(fs.readFileSync(path.join(root, 'amplify.local.json'), 'utf8'))
+} catch {}
+
+const url = process.env.AMPLIFY_BACKEND_URL || localConfig?.local?.endpoint
+const localMode = Boolean(url && /^http:\/\/(localhost|127\.0\.0\.1)(?::|\/|$)/.test(url))
+const key = process.env.AMPLIFY_BACKEND_PUBLISHABLE_KEY || (localMode ? 'hpk_v1.local' : undefined)
+
+if (!url || !key) {
+  console.error('Set AMPLIFY_BACKEND_URL and AMPLIFY_BACKEND_PUBLISHABLE_KEY (local mode uses amplify.local.json and hpk_v1.local).')
+  process.exit(2)
+}
+if (!localMode && !process.env.AWS_REGION && !process.env.AWS_DEFAULT_REGION) {
+  console.error('For a deployed backend, set AWS_REGION to the backend region so service_role SigV4 signing works.')
+  process.exit(2)
+}
+
+const credentials = fromNodeProviderChain()
+const admin = createClient(url, { awsCredentialsProvider: credentials })
+const adminAuth = createServerAdmin({ baseUrl: `${url}/auth`, awsCredentialsProvider: credentials })
+const anon = createClient(url, key)
+
+const rows = (data) => (Array.isArray(data) ? data : data == null ? [] : [data])
+const row = (data) => rows(data)[0] ?? null
+const errText = (error) => `${error?.code ?? error?.status ?? 'error'}: ${error?.message ?? String(error)}`
+
+async function ok(promise, label) {
+  const res = await promise
+  if (res?.error) throw new Error(`${label} failed -> ${errText(res.error)}`)
+  return res?.data
+}
+
+async function expectError(promise, label) {
+  const res = await promise
+  if (!res?.error) throw new Error(`${label} -> expected an error, got ${JSON.stringify(res?.data)}`)
+  return res.error
+}
+
+function expectSet(actual, expected, label) {
+  const a = [...actual].sort()
+  const e = [...expected].sort()
+  if (JSON.stringify(a) !== JSON.stringify(e)) {
+    throw new Error(`${label} -> expected ${JSON.stringify(e)}, got ${JSON.stringify(a)}`)
+  }
+}
+
+const suffix = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+const password = `Fogdrill-${suffix}-Aa1!`
+
+const userClients = {}
+const userIds = []
+const roomIds = []
+
+async function createTestUser(label) {
+  const email = `fogdrill-rls-${label}-${suffix}@example.com`
+  const client = createClient(url, key)
+  const signUp = await client.auth.signUp.email({ email, password, name: `RLS ${label}` })
+  if (signUp.error) throw new Error(`signUp ${label} -> ${errText(signUp.error)}`)
+  let session = await client.auth.getSession()
+  if (session.error) throw new Error(`getSession ${label} -> ${errText(session.error)}`)
+  if (!session.data?.session) {
+    const signIn = await client.auth.signIn.email({ email, password })
+    if (signIn.error) throw new Error(`signIn ${label} -> ${errText(signIn.error)}`)
+    session = await client.auth.getSession()
+    if (session.error) throw new Error(`getSession after signIn ${label} -> ${errText(session.error)}`)
+  }
+  const id = session.data?.session?.user?.id
+  if (!id) throw new Error(`no signed-in user id for ${label}`)
+  userClients[label] = { client, email, id }
+  userIds.push(id)
+  return userClients[label]
+}
+
+const clue = {}
+const cases = []
+
+function testCase(kind, name, run) {
+  cases.push({ kind, name, run })
+}
+
+async function visibleClueTitles(user, roomId) {
+  const data = await ok(
+    user.client.from('clues').select('id,title,role,shared_at,revealed_at').eq('room_id', roomId),
+    `${user.email} clues select`,
+  )
+  return rows(data).map((c) => c.title)
+}
+
+async function eventSeqList(client, roomId) {
+  const data = await ok(
+    client.from('events').select('id,room_id,seq,type,actor_role,payload,created_at').eq('room_id', roomId).order('seq'),
+    'events select',
+  )
+  return rows(data)
+}
+
+async function playerRole(userId) {
+  const data = await ok(
+    admin.from('players').select('role').eq('room_id', clue.roomId).eq('user_id', userId),
+    'admin player role select',
+  )
+  return row(data)?.role
+}
+
+async function roomStateVersion(roomId) {
+  const data = await ok(
+    admin.from('rooms').select('state_version').eq('id', roomId),
+    'admin room state_version select',
+  )
+  return Number(row(data)?.state_version)
+}
+
+let pendingSharedAt = null
+
+testCase('positive', 'rooms: a member sees their own room', async () => {
+  const data = await ok(userClients.a.client.from('rooms').select('id,code'), 'A rooms select')
+  const ids = rows(data).map((r) => Number(r.id))
+  if (!ids.includes(clue.roomId) || ids.includes(clue.otherRoomId)) {
+    throw new Error(`A room ids -> ${JSON.stringify(ids)}`)
+  }
+  const dRooms = rows(await ok(userClients.d.client.from('rooms').select('id'), 'D rooms select')).map((r) => Number(r.id))
+  expectSet(dRooms, [clue.otherRoomId], 'D rooms')
+})
+
+testCase('negative', 'rooms: an outsider cannot read another room', async () => {
+  const data = await ok(userClients.d.client.from('rooms').select('id').eq('id', clue.roomId), 'D outsider room select')
+  expectSet(rows(data).map((r) => Number(r.id)), [], 'D outsider rooms')
+})
+
+testCase('positive', 'players: same-room members are visible', async () => {
+  const data = await ok(
+    userClients.a.client.from('players').select('user_id,role').eq('room_id', clue.roomId),
+    'A players select',
+  )
+  const ids = rows(data).map((p) => p.user_id)
+  expectSet(ids, [userClients.a.id, userClients.b.id, userClients.c.id], 'A players')
+})
+
+testCase('negative', 'players: an outsider cannot read another room players', async () => {
+  const data = await ok(
+    userClients.d.client.from('players').select('user_id').eq('room_id', clue.roomId),
+    'D outsider players select',
+  )
+  expectSet(rows(data).map((p) => p.user_id), [], 'D outsider players')
+})
+
+testCase('positive', 'players: a member can update only their own display_name', async () => {
+  const data = await ok(
+    userClients.a.client
+      .from('players')
+      .update({ display_name: `RLS A ${suffix}` })
+      .eq('room_id', clue.roomId)
+      .eq('user_id', userClients.a.id)
+      .select('display_name'),
+    'A display_name update',
+  )
+  const updated = row(data)
+  if (updated?.display_name !== `RLS A ${suffix}`) throw new Error(`display_name -> ${JSON.stringify(updated)}`)
+})
+
+testCase('negative', 'players: a member cannot change their role', async () => {
+  await expectError(
+    userClients.a.client
+      .from('players')
+      .update({ role: 'app' })
+      .eq('room_id', clue.roomId)
+      .eq('user_id', userClients.a.id)
+      .select('role'),
+    'A role update',
+  )
+  if ((await playerRole(userClients.a.id)) !== 'infra') throw new Error('A role changed')
+})
+
+testCase('negative', 'players: an outsider cannot insert a player into another room', async () => {
+  await expectError(
+    userClients.d.client
+      .from('players')
+      .insert({ room_id: clue.roomId, user_id: userClients.d.id, role: 'infra', display_name: 'intruder' })
+      .select(),
+    'D cross-room player insert',
+  )
+  const data = await ok(
+    admin.from('players').select('user_id').eq('room_id', clue.roomId).eq('user_id', userClients.d.id),
+    'admin forged player check',
+  )
+  expectSet(rows(data), [], 'forged player rows')
+})
+
+testCase('positive', 'clues: a member sees own role only after reveal time', async () => {
+  expectSet(await visibleClueTitles(userClients.a, clue.roomId), ['infra-now'], 'A visible clues')
+  expectSet(await visibleClueTitles(userClients.b, clue.roomId), ['app-for-share', 'app-private'], 'B visible clues')
+  expectSet(await visibleClueTitles(userClients.c, clue.roomId), ['support-now'], 'C visible clues')
+})
+
+testCase('negative', 'clues: an outsider sees no clues in another room', async () => {
+  expectSet(await visibleClueTitles(userClients.d, clue.roomId), [], 'D visible clues')
+})
+
+testCase('positive', 'clues: share_clue shares a revealed own-role clue', async () => {
+  const data = await ok(
+    userClients.b.client.rpc('share_clue', { p_clue_id: clue.appForShare }),
+    'B share_clue app-for-share',
+  )
+  const shared = row(data)
+  if (!shared?.shared_at || shared.shared_by !== userClients.b.id) {
+    throw new Error(`shared row -> ${JSON.stringify(shared)}`)
+  }
+  pendingSharedAt = shared.shared_at
+})
+
+testCase('negative', 'clues: share_clue rejects another role unshared clue', async () => {
+  await expectError(
+    userClients.b.client.rpc('share_clue', { p_clue_id: clue.infraNow }),
+    'B share_clue infra-now',
+  )
+  const data = await ok(admin.from('clues').select('shared_at,shared_by').eq('id', clue.infraNow), 'admin infra-now select')
+  const c = row(data)
+  if (c?.shared_at !== null || c?.shared_by !== null) throw new Error(`infra-now changed -> ${JSON.stringify(c)}`)
+})
+
+testCase('negative', 'clues: share_clue rejects an unrevealed own-role clue', async () => {
+  await expectError(
+    userClients.b.client.rpc('share_clue', { p_clue_id: clue.appFuture }),
+    'B share_clue app-future',
+  )
+  const data = await ok(admin.from('clues').select('shared_at').eq('id', clue.appFuture), 'admin app-future select')
+  if (row(data)?.shared_at !== null) throw new Error('app-future was shared')
+})
+
+testCase('positive', 'clues: share_clue is idempotent for shared_at/shared_by', async () => {
+  const data = await ok(
+    userClients.b.client.rpc('share_clue', { p_clue_id: clue.appForShare }),
+    'B share_clue app-for-share again',
+  )
+  const shared = row(data)
+  if (shared?.shared_at !== pendingSharedAt || shared?.shared_by !== userClients.b.id) {
+    throw new Error(`idempotent share -> ${JSON.stringify(shared)}`)
+  }
+})
+
+testCase('positive', 'clues: shared clues become visible to other roles', async () => {
+  expectSet(await visibleClueTitles(userClients.a, clue.roomId), ['app-for-share', 'infra-now'], 'A after share')
+  expectSet(await visibleClueTitles(userClients.c, clue.roomId), ['app-for-share', 'support-now'], 'C after share')
+  expectSet(await visibleClueTitles(userClients.d, clue.roomId), [], 'D after share')
+})
+
+testCase('negative', 'clues: direct shared_at/shared_by update is refused', async () => {
+  await expectError(
+    userClients.a.client
+      .from('clues')
+      .update({ shared_at: new Date().toISOString(), shared_by: userClients.a.id })
+      .eq('id', clue.appPrivate)
+      .select(),
+    'A forge clue share',
+  )
+  const data = await ok(admin.from('clues').select('shared_at,shared_by').eq('id', clue.appPrivate), 'admin app-private select')
+  const c = row(data)
+  if (c?.shared_at !== null || c?.shared_by !== null) throw new Error(`app-private forged -> ${JSON.stringify(c)}`)
+})
+
+testCase('positive', 'events: a member submits a command and actor_role comes from players', async () => {
+  const data = await ok(
+    userClients.a.client.rpc('submit_command', {
+      p_room_id: clue.roomId,
+      p_type: 'restart',
+      p_payload: { actor_role: 'support', state_version: 999, reason: 'spike' },
+    }),
+    'A submit_command restart',
+  )
+  const ev = row(data)
+  if (Number(ev?.seq) !== 1 || ev?.type !== 'restart' || ev?.actor_role !== 'infra') {
+    throw new Error(`first event -> ${JSON.stringify(ev)}`)
+  }
+  if (ev?.payload?.actor_role !== 'support' || ev?.payload?.state_version !== 999) {
+    throw new Error(`payload not preserved -> ${JSON.stringify(ev?.payload)}`)
+  }
+  clue.firstEventId = ev.id
+})
+
+testCase('positive', 'events: seq increases across different actor roles', async () => {
+  const b = row(await ok(
+    userClients.b.client.rpc('submit_command', { p_room_id: clue.roomId, p_type: 'rollback', p_payload: {} }),
+    'B submit_command rollback',
+  ))
+  const c = row(await ok(
+    userClients.c.client.rpc('submit_command', { p_room_id: clue.roomId, p_type: 'scale', p_payload: {} }),
+    'C submit_command scale',
+  ))
+  if (Number(b?.seq) !== 2 || b?.actor_role !== 'app') throw new Error(`B event -> ${JSON.stringify(b)}`)
+  if (Number(c?.seq) !== 3 || c?.actor_role !== 'support') throw new Error(`C event -> ${JSON.stringify(c)}`)
+})
+
+testCase('positive', 'events: concurrent commands are serialized by the room lock', async () => {
+  const calls = [
+    [userClients.a, 'scale'],
+    [userClients.b, 'restart'],
+    [userClients.c, 'rollback'],
+    [userClients.a, 'rollback'],
+    [userClients.b, 'scale'],
+    [userClients.c, 'restart'],
+  ]
+  const results = await Promise.all(calls.map(([u, type]) =>
+    ok(u.client.rpc('submit_command', { p_room_id: clue.roomId, p_type: type, p_payload: { concurrent: true } })),
+  ))
+  const seqs = results.map((r) => Number(row(r)?.seq)).sort((x, y) => x - y)
+  expectSet(seqs, [4, 5, 6, 7, 8, 9], 'concurrent seqs')
+  if (await roomStateVersion(clue.roomId) !== 9) {
+    throw new Error(`state_version -> ${await roomStateVersion(clue.roomId)}`)
+  }
+})
+
+testCase('negative', 'events: invalid command type is refused', async () => {
+  await expectError(
+    userClients.a.client.rpc('submit_command', { p_room_id: clue.roomId, p_type: 'deploy', p_payload: {} }),
+    'A invalid command',
+  )
+  if ((await eventSeqList(admin, clue.roomId)).length !== 9) throw new Error('event was inserted')
+})
+
+testCase('negative', 'events: non-member and anon submit_command are refused', async () => {
+  await expectError(
+    userClients.d.client.rpc('submit_command', { p_room_id: clue.roomId, p_type: 'restart', p_payload: {} }),
+    'D submit_command',
+  )
+  await expectError(
+    anon.rpc('submit_command', { p_room_id: clue.roomId, p_type: 'restart', p_payload: {} }),
+    'anon submit_command',
+  )
+  if ((await eventSeqList(admin, clue.roomId)).length !== 9) throw new Error('event was inserted')
+})
+
+testCase('negative', 'events: non-object payload is refused', async () => {
+  await expectError(
+    userClients.a.client.rpc('submit_command', { p_room_id: clue.roomId, p_type: 'scale', p_payload: [] }),
+    'A array payload',
+  )
+  if ((await eventSeqList(admin, clue.roomId)).length !== 9) throw new Error('event was inserted')
+})
+
+testCase('positive', 'events: room members read the event log', async () => {
+  const events = await eventSeqList(userClients.a.client, clue.roomId)
+  expectSet(events.map((e) => Number(e.seq)), [1, 2, 3, 4, 5, 6, 7, 8, 9], 'A event seqs')
+})
+
+testCase('negative', 'events: an outsider cannot read the room event log', async () => {
+  const events = await eventSeqList(userClients.d.client, clue.roomId)
+  expectSet(events, [], 'D event rows')
+})
+
+testCase('negative', 'events: direct client insert/update/delete are refused', async () => {
+  await expectError(
+    userClients.a.client.from('events').insert({
+      room_id: clue.roomId,
+      seq: 1000,
+      type: 'restart',
+      actor_role: 'infra',
+      payload: {},
+    }).select(),
+    'A direct event insert',
+  )
+  await expectError(
+    userClients.a.client.from('events').update({ type: 'scale' }).eq('id', clue.firstEventId).select(),
+    'A direct event update',
+  )
+  await expectError(
+    userClients.a.client.from('events').delete().eq('id', clue.firstEventId).select(),
+    'A direct event delete',
+  )
+  const events = await eventSeqList(admin, clue.roomId)
+  if (events.length !== 9) throw new Error(`event count changed -> ${events.length}`)
+  if (events.find((e) => e.id === clue.firstEventId)?.type !== 'restart') throw new Error('first event mutated')
+})
+
+testCase('negative', 'defense in depth: admin triggers still block role/share/event mutations', async () => {
+  await expectError(
+    admin.from('players').update({ role: 'app' }).eq('room_id', clue.roomId).eq('user_id', userClients.a.id).select(),
+    'admin role update',
+  )
+  if ((await playerRole(userClients.a.id)) !== 'infra') throw new Error('admin role update changed A')
+
+  await expectError(
+    admin.from('clues').update({ shared_at: new Date().toISOString(), shared_by: userClients.b.id }).eq('id', clue.appPrivate).select(),
+    'admin forge clue share',
+  )
+  const clueRow = row(await ok(admin.from('clues').select('shared_at').eq('id', clue.appPrivate), 'admin clue select'))
+  if (clueRow?.shared_at !== null) throw new Error('admin forged shared_at')
+
+  await expectError(
+    admin.from('events').update({ type: 'scale' }).eq('id', clue.firstEventId).select(),
+    'admin event update',
+  )
+  const first = (await eventSeqList(admin, clue.roomId)).find((e) => e.id === clue.firstEventId)
+  if (first?.type !== 'restart') throw new Error('admin event update mutated event')
+})
+
+console.log(`Backend: ${url} (${localMode ? 'local' : 'deployed'})`)
+console.log(`Case manifest: ${cases.filter((c) => c.kind === 'positive').length} positive, ${cases.filter((c) => c.kind === 'negative').length} negative`)
+for (const c of cases) console.log(`  [${c.kind}] ${c.name}`)
+
+const results = []
+let setupError = null
+
+try {
+  await createTestUser('a')
+  await createTestUser('b')
+  await createTestUser('c')
+  await createTestUser('d')
+
+  const roomRows = await ok(
+    admin.from('rooms').insert([
+      { code: `RLS-${suffix}-MAIN`, scenario_id: 'rls-spike', status: 'active' },
+      { code: `RLS-${suffix}-OTHER`, scenario_id: 'rls-spike-other', status: 'active' },
+    ]).select('id'),
+    'admin rooms insert',
+  )
+  const [mainRoom, otherRoom] = rows(roomRows)
+  if (!mainRoom?.id || !otherRoom?.id) throw new Error('room insert returned no ids')
+  roomIds.push(mainRoom.id, otherRoom.id)
+  clue.roomId = Number(mainRoom.id)
+  clue.otherRoomId = Number(otherRoom.id)
+
+  await ok(
+    admin.from('players').insert([
+      { room_id: clue.roomId, user_id: userClients.a.id, role: 'infra', display_name: 'A' },
+      { room_id: clue.roomId, user_id: userClients.b.id, role: 'app', display_name: 'B' },
+      { room_id: clue.roomId, user_id: userClients.c.id, role: 'support', display_name: 'C' },
+      { room_id: clue.otherRoomId, user_id: userClients.d.id, role: 'infra', display_name: 'D' },
+    ]).select('id'),
+    'admin players insert',
+  )
+
+  const past = new Date(Date.now() - 60_000).toISOString()
+  const future = new Date(Date.now() + 3_600_000).toISOString()
+  const clueSpecs = [
+    ['infraNow', 'infra', 'infra-now', true],
+    ['infraFuture', 'infra', 'infra-future', false],
+    ['appForShare', 'app', 'app-for-share', true],
+    ['appPrivate', 'app', 'app-private', true],
+    ['appFuture', 'app', 'app-future', false],
+    ['supportNow', 'support', 'support-now', true],
+    ['supportFuture', 'support', 'support-future', false],
+  ]
+  const specIndex = new Map(clueSpecs.map(([k, role, title, revealed]) => [title, { k, role, revealed }]))
+  const insertedClues = await ok(
+    admin.from('clues').insert(clueSpecs.map(([, role, title, revealed]) => ({
+      room_id: clue.roomId,
+      role,
+      title,
+      body: `${title} body`,
+      reveal_offset_seconds: revealed ? 0 : 3600,
+      revealed_at: revealed ? past : future,
+    }))).select('id,title'),
+    'admin clues insert',
+  )
+  for (const c of rows(insertedClues)) {
+    const spec = specIndex.get(c.title)
+    if (spec) clue[spec.k] = Number(c.id)
+  }
+  if (Object.keys(clue).some((k) => k !== 'roomId' && k !== 'otherRoomId' && clue[k] == null)) {
+    throw new Error(`clue fixture ids missing -> ${JSON.stringify(clue)}`)
+  }
+} catch (error) {
+  setupError = error
+  console.error(`SETUP FAILED: ${error.stack || error.message}`)
+} finally {
+  if (!setupError) {
+    for (const c of cases) {
+      try {
+        await c.run()
+        results.push({ ...c, status: 'PASS' })
+        console.log(`PASS [${c.kind}] ${c.name}`)
+      } catch (error) {
+        results.push({ ...c, status: 'FAIL', error: error.message })
+        console.error(`FAIL [${c.kind}] ${c.name}: ${error.message}`)
+      }
+    }
+  }
+
+  for (const roomId of roomIds) {
+    const res = await admin.from('rooms').delete().eq('id', roomId).select('id')
+    if (res?.error) console.error(`CLEANUP room ${roomId} failed -> ${errText(res.error)}`)
+  }
+  for (const userId of userIds) {
+    const res = await adminAuth.deleteUser({ userId })
+    if (res?.error) console.error(`CLEANUP user ${userId} failed -> ${errText(res.error)}`)
+  }
+}
+
+const failed = results.filter((r) => r.status === 'FAIL')
+console.log(`\nSummary: ${results.length - failed.length}/${results.length} passed`)
+if (failed.length) {
+  for (const f of failed) console.error(`  FAIL [${f.kind}] ${f.name}: ${f.error}`)
+}
+process.exit(setupError || failed.length ? 1 : 0)
