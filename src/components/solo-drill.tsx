@@ -21,7 +21,15 @@ type RoomRow = {
   status: string;
   time_scale: number | string;
   started_at: string | null;
+  ended_at: string | null;
   state_version: number | string;
+  scenario_state: string;
+  manual_command: boolean;
+  scale_due_at: string | null;
+  rollback_due_at: string | null;
+  restart_due_at: string | null;
+  restart_prev_state: string | null;
+  ended_reason: string | null;
 };
 
 type Room = Omit<RoomRow, "id" | "time_scale" | "state_version"> & {
@@ -46,6 +54,7 @@ type ClueRow = {
   revealed_at: string | null;
   shared_at: string | null;
   shared_by: string | null;
+  card: { lines?: Array<{ label: string; value: string }> } | null;
 };
 
 type Clue = Omit<ClueRow, "id" | "room_id"> & {
@@ -57,7 +66,14 @@ type EventRow = {
   seq: number | string;
   type: string;
   actor_role: Role;
-  payload: { clue_id?: number | string } | null;
+  payload: {
+    clue_id?: number | string;
+    text?: string;
+    rows?: number;
+    clue_key?: string;
+    state?: string;
+    execute_at_seconds?: number;
+  } | null;
   created_at: string;
 };
 
@@ -78,10 +94,6 @@ const SOLO_DRILL_SECONDS = 60;
 const TEAM_DRILL_SECONDS = 480;
 const POLL_INTERVAL_MS = 1500;
 const ROLES: Role[] = ["infra", "app", "support"];
-const BOT_SCHEDULE = [
-  { role: "app" as const, seconds: 15, name: "Bot App" },
-  { role: "support" as const, seconds: 30, name: "Bot Support" },
-];
 const ROLE_ORDER: Record<Role, number> = { infra: 0, app: 1, support: 2 };
 
 const cardClass =
@@ -166,14 +178,6 @@ function actorLabel(
   return players.find((player) => player.role === role)?.display_name ?? role;
 }
 
-function formatDelay(clue: Clue): string {
-  if (!clue.shared_at || !clue.revealed_at) return "Not shared";
-  const seconds =
-    (new Date(clue.shared_at).getTime() - new Date(clue.revealed_at).getTime()) /
-    1000;
-  return `${Math.max(0, seconds).toFixed(1)}s`;
-}
-
 function formatRemaining(seconds: number, mode: DrillMode): string {
   if (mode !== "team") return `${seconds}s`;
   const minutes = Math.floor(seconds / 60);
@@ -183,7 +187,91 @@ function formatRemaining(seconds: number, mode: DrillMode): string {
 
 function eventLabel(event: EventLog): string {
   if (event.type === "clue_shared") return "단서 공유";
+  if (event.type === "bot_message") return "메시지";
+  if (event.type === "scale_preview") return "SCALE 예고";
+  if (event.type === "scale_canceled") return "SCALE 취소";
+  if (event.type === "isolation_proof") return "격리 증명";
+  if (event.type === "recurrence") return "장애 재발";
+  if (event.type === "timeout") return "TIMEOUT";
   return `${event.type} 명령`;
+}
+
+function clueShareStatus(
+  clue: Clue | undefined,
+  endedAt: string | null,
+): string {
+  if (!clue || !clue.revealed_at) return "Not yet available";
+  const revealMs = new Date(clue.revealed_at).getTime();
+  const endMs = endedAt ? new Date(endedAt).getTime() : Date.now();
+  if (Number.isNaN(revealMs) || revealMs > endMs) return "Not yet available";
+  if (!clue.shared_at) return "Not shared before the drill ended.";
+  const delay = Math.max(
+    0,
+    (new Date(clue.shared_at).getTime() - revealMs) / 1000,
+  );
+  if (delay < 0.05) return "0s — Shared immediately";
+  if (delay <= 2) return "Shared within 2 seconds. The scale-up never ran.";
+  return `${delay.toFixed(1)}s — Information-sharing delay`;
+}
+
+function outcomeMessage(state: string): string | null {
+  if (state === "RESOLVED") {
+    return "Previous version restored. New PDF requests have stopped. Database connections are becoming available again.";
+  }
+  if (state === "SCALED_WORSE") {
+    return "The 2 new servers requested 40 more connections, exceeding the database's 100-connection limit. New connections are being rejected.";
+  }
+  if (state === "RESTART_DIP") {
+    return "Errors back. Restart bought you a few seconds, then database connections filled up again. Restart didn't fix the cause. What changed today?";
+  }
+  return null;
+}
+
+function eventDescription(
+  event: EventLog,
+  clues: Clue[],
+  players: Player[],
+  currentUserId: string | undefined,
+  myRole: Role | null,
+): string {
+  const actor = actorLabel(
+    event.actor_role,
+    players,
+    event.actor_role === myRole ? currentUserId : null,
+    currentUserId,
+  );
+  if (event.type === "clue_shared") {
+    const clue = clues.find(
+      (item) => item.id === Number(event.payload?.clue_id),
+    );
+    return `${actor} shared ${clue?.title ?? `clue #${event.payload?.clue_id}`}`;
+  }
+  if (event.type === "bot_message") {
+    return event.payload?.text ?? "메시지";
+  }
+  if (event.type === "scale_preview") {
+    return `${actor}: SCALE 예고 (${event.payload?.execute_at_seconds ?? 25}초 실행 예정)`;
+  }
+  if (event.type === "scale_canceled") {
+    return `${actor}: SCALE 취소`;
+  }
+  if (event.type === "scale") {
+    return `${actor}: Scale · add servers`;
+  }
+  if (event.type === "restart") {
+    return `${actor}: Restart · reboot servers`;
+  }
+  if (event.type === "rollback") {
+    return `${actor}: Rollback · revert latest release`;
+  }
+  if (event.type === "recurrence") {
+    return `${actor}: 장애 재발 (${event.payload?.state ?? "SCALED_WORSE"})`;
+  }
+  if (event.type === "isolation_proof") {
+    return `Support: ${event.payload?.clue_key ?? "I2"} 격리 증명 — ${event.payload?.rows ?? 0} rows`;
+  }
+  if (event.type === "timeout") return "TIMEOUT";
+  return `${actor}: ${event.type}`;
 }
 
 export default function SoloDrill() {
@@ -206,9 +294,9 @@ export default function SoloDrill() {
   const [clues, setClues] = useState<Clue[]>([]);
   const [events, setEvents] = useState<EventLog[]>([]);
   const [remaining, setRemaining] = useState(SOLO_DRILL_SECONDS);
+  const [nowMs, setNowMs] = useState(0);
   const [sharingId, setSharingId] = useState<number | null>(null);
   const [commandBusy, setCommandBusy] = useState<CommandType | null>(null);
-  const [replicas, setReplicas] = useState(3);
   const [lastCommand, setLastCommand] = useState<LastCommand | null>(null);
   const [proof, setProof] = useState<ProofState | null>(null);
   const [proofBusy, setProofBusy] = useState(false);
@@ -221,7 +309,7 @@ export default function SoloDrill() {
     drillMode === "team" ? TEAM_DRILL_SECONDS : SOLO_DRILL_SECONDS;
   const myRole =
     players.find((player) => player.user_id === user?.id)?.role ??
-    (drillMode === "solo" ? "infra" : null);
+    (drillMode === "solo" ? "support" : null);
   const durationLabel = drillMode === "team" ? "8분" : "60초";
 
   useEffect(() => {
@@ -252,7 +340,7 @@ export default function SoloDrill() {
     const backend = getBackend();
 
     if (runBots) {
-      const botResult = await backend.rpc("run_solo_bot_shares", {
+      const botResult = await backend.rpc("run_solo_bot_script", {
         p_room_id: roomId,
       });
       if (botResult.error) throw new Error(errorMessage(botResult.error));
@@ -262,7 +350,9 @@ export default function SoloDrill() {
       await Promise.all([
         backend
           .from("rooms")
-          .select("id,code,scenario_id,status,time_scale,started_at,state_version")
+          .select(
+            "id,code,scenario_id,status,time_scale,started_at,ended_at,state_version,scenario_state,manual_command,scale_due_at,rollback_due_at,restart_due_at,restart_prev_state,ended_reason",
+          )
           .eq("id", roomId)
           .maybeSingle(),
         backend
@@ -272,7 +362,7 @@ export default function SoloDrill() {
         backend
           .from("clues")
           .select(
-            "id,room_id,role,title,body,reveal_offset_seconds,revealed_at,shared_at,shared_by",
+            "id,room_id,role,title,body,reveal_offset_seconds,revealed_at,shared_at,shared_by,card",
           )
           .eq("room_id", roomId)
           .order("id"),
@@ -280,8 +370,8 @@ export default function SoloDrill() {
           .from("events")
           .select("seq,type,actor_role,payload,created_at")
           .eq("room_id", roomId)
-          .order("seq", { ascending: false })
-          .limit(8),
+          .order("seq", { ascending: true })
+          .limit(100),
       ]);
 
     if (roomResult.error) throw new Error(errorMessage(roomResult.error));
@@ -291,15 +381,51 @@ export default function SoloDrill() {
 
     const nextRoom = firstRow<RoomRow>(roomResult.data);
     const normalizedRoom = nextRoom ? normalizeRoom(nextRoom) : null;
+    let eventRows = asRows<EventRow>(eventsResult.data).map((event) => ({
+      ...event,
+      seq: Number(event.seq),
+    }));
+
+    if (
+      runBots &&
+      normalizedRoom?.scenario_id === "solo" &&
+      normalizedRoom.status === "running" &&
+      normalizedRoom.started_at &&
+      !normalizedRoom.manual_command &&
+      normalizedRoom.scenario_state !== "RESOLVED" &&
+      normalizedRoom.scenario_state !== "TIMEOUT" &&
+      Date.now() - new Date(normalizedRoom.started_at).getTime() >= 12_200 &&
+      !eventRows.some((event) => event.type === "isolation_proof")
+    ) {
+      const proofResult = await backend.rpc("solo_isolation_proof", {
+        p_room_id: roomId,
+      });
+      if (proofResult.error) throw new Error(errorMessage(proofResult.error));
+      const rows = Number(proofResult.data ?? 0);
+      const recordResult = await backend.rpc("record_solo_isolation_proof", {
+        p_room_id: roomId,
+        p_rows: rows,
+      });
+      if (recordResult.error) throw new Error(errorMessage(recordResult.error));
+      const refreshedEvents = await backend
+        .from("events")
+        .select("seq,type,actor_role,payload,created_at")
+        .eq("room_id", roomId)
+        .order("seq", { ascending: true })
+        .limit(100);
+      if (refreshedEvents.error) {
+        throw new Error(errorMessage(refreshedEvents.error));
+      }
+      eventRows = asRows<EventRow>(refreshedEvents.data).map((event) => ({
+        ...event,
+        seq: Number(event.seq),
+      }));
+    }
+
     if (normalizedRoom) setRoom(normalizedRoom);
     setPlayers(asRows<Player>(playersResult.data));
     setClues(asRows<ClueRow>(cluesResult.data).map(normalizeClue));
-    setEvents(
-      asRows<EventRow>(eventsResult.data).map((event) => ({
-        ...event,
-        seq: Number(event.seq),
-      })),
-    );
+    setEvents(eventRows);
     setError(null);
     return normalizedRoom;
   }, []);
@@ -329,6 +455,13 @@ export default function SoloDrill() {
           setRemaining(drillSeconds);
           setPhase("drill");
         }
+        if (
+          !cancelled &&
+          phase === "drill" &&
+          latestRoom?.status === "ended"
+        ) {
+          setPhase("result");
+        }
       } catch (pollError) {
         if (!cancelled) setError(errorMessage(pollError));
       }
@@ -352,7 +485,9 @@ export default function SoloDrill() {
     if (Number.isNaN(endAt)) return;
 
     const tick = () => {
-      const left = Math.max(0, Math.ceil((endAt - Date.now()) / 1000));
+      const current = Date.now();
+      const left = Math.max(0, Math.ceil((endAt - current) / 1000));
+      setNowMs(current);
       setRemaining(left);
       if (left <= 0) setPhase("result");
     };
@@ -371,7 +506,20 @@ export default function SoloDrill() {
     async function refreshResult() {
       if (cancelled) return;
       try {
-        await loadRoomData(roomId, drillMode === "solo");
+        const backend = getBackend();
+        if (drillMode === "solo") {
+          const botResult = await backend.rpc("run_solo_bot_script", {
+            p_room_id: roomId,
+          });
+          if (botResult.error) throw new Error(errorMessage(botResult.error));
+        }
+        const finishResult = await backend.rpc("finish_drill", {
+          p_room_id: roomId,
+        });
+        if (finishResult.error) {
+          throw new Error(errorMessage(finishResult.error));
+        }
+        await loadRoomData(roomId, false);
       } catch (resultError) {
         if (!cancelled) setError(errorMessage(resultError));
       }
@@ -604,22 +752,14 @@ export default function SoloDrill() {
   async function sendCommand(type: CommandType) {
     if (activeRoomId === null) return;
 
-    if (
-      type === "scale" &&
-      (!Number.isInteger(replicas) || replicas < 1 || replicas > 10)
-    ) {
-      setError("scale replicas는 1~10 사이 정수여야 합니다.");
-      return;
-    }
-
     setCommandBusy(type);
     setError(null);
 
     try {
       const backend = getBackend();
       const idempotencyKey = newIdempotencyKey();
-      const payload = type === "scale" ? { replicas } : {};
-      const result = await backend.rpc("submit_command", {
+      const payload = type === "scale" ? { replicas: 2 } : {};
+      const result = await backend.rpc("submit_drill_command", {
         p_room_id: activeRoomId,
         p_type: type,
         p_idempotency_key: idempotencyKey,
@@ -627,7 +767,8 @@ export default function SoloDrill() {
       });
       if (result.error) throw new Error(errorMessage(result.error));
       setLastCommand({ type, key: idempotencyKey });
-      await loadRoomData(activeRoomId, drillMode === "solo");
+      const latestRoom = await loadRoomData(activeRoomId, drillMode === "solo");
+      if (latestRoom?.status === "ended") setPhase("result");
     } catch (commandError) {
       setError(errorMessage(commandError));
     } finally {
@@ -646,7 +787,7 @@ export default function SoloDrill() {
         .from("clues")
         .select("id,role,title")
         .eq("room_id", activeRoomId)
-        .neq("role", myRole ?? "infra")
+        .neq("role", myRole ?? "support")
         .is("shared_at", null);
       if (result.error) throw new Error(errorMessage(result.error));
 
@@ -679,6 +820,12 @@ export default function SoloDrill() {
   );
   const waitingPlayers = [...players].sort(
     (a, b) => ROLE_ORDER[a.role] - ROLE_ORDER[b.role],
+  );
+  const s1Clue = clues.find((clue) => clue.title === "S1");
+  const rollbackExecuted = events.some((event) => event.type === "rollback");
+  const scaleExecuted = events.some((event) => event.type === "scale");
+  const isolationEvent = events.find(
+    (event) => event.type === "isolation_proof",
   );
 
   return (
@@ -727,19 +874,25 @@ export default function SoloDrill() {
             <div className="grid gap-8 md:grid-cols-[1.15fr_0.85fr]">
               <div className="flex flex-col justify-center">
                 <span className="w-fit rounded-full bg-slate-900 px-3 py-1 text-xs font-semibold uppercase tracking-[0.18em] text-white">
-                  60s · solo · RLS
+                  60s solo · 8m team · RLS
                 </span>
                 <h2 className="mt-4 text-3xl font-bold tracking-tight sm:text-4xl">
-                  60초 솔로 드릴
+                  Friday Checkout Crisis
                 </h2>
                 <p className="mt-3 max-w-xl text-base leading-7 text-slate-600">
-                  인프라 담당자로서 공개된 단서를 팀에 공유하고, 봇의 공유와 명령
-                  이벤트를 지켜보세요. 모든 데이터는 RLS가 적용된 Data API로만
-                  읽고 씁니다.
+                  One in three checkouts is failing. Your team has 60 seconds to
+                  find out why.
+                </p>
+                <p className="mt-3 max-w-xl text-sm leading-6 text-slate-600">
+                  You&apos;re Support. Share what matters and guide your
+                  team&apos;s response. Your clues are visible only to you.
+                </p>
+                <p className="mt-2 text-xs font-semibold uppercase tracking-[0.14em] text-slate-500">
+                  Checkout failure rate 34% · First report 2:06 PM
                 </p>
                 <ul className="mt-5 space-y-2 text-sm text-slate-600">
-                  <li>내 역할은 infra이며, 공개된 단서만 볼 수 있습니다.</li>
-                  <li>app 봇은 15초, support 봇은 30초에 서버에서 단서를 공유합니다.</li>
+                  <li>모든 데이터는 RLS가 적용된 Data API로만 읽고 씁니다.</li>
+                  <li>솔로에서는 Support 역할로 단서를 공유하고 봇 스크립트를 지켜봅니다.</li>
                   <li>rollback, restart, scale 명령은 idempotency key와 함께 제출됩니다.</li>
                 </ul>
                 <button
@@ -770,7 +923,7 @@ export default function SoloDrill() {
                     </p>
                     <p className="text-sm text-slate-600">
                       솔로 역할:{" "}
-                      <span className="font-semibold text-slate-900">infra</span>
+                      <span className="font-semibold text-slate-900">support</span>
                     </p>
                     <button
                       type="button"
@@ -1053,6 +1206,40 @@ export default function SoloDrill() {
                     {room.time_scale}x clue clock
                   </span>
                 </div>
+                {room.scenario_state === "SCALED_WORSE" ? (
+                  <p className="mt-4 rounded-2xl bg-rose-500/20 px-4 py-3 text-sm text-rose-100">
+                    {outcomeMessage(room.scenario_state)}
+                  </p>
+                ) : null}
+                {nowMs > 0 &&
+                room.rollback_due_at &&
+                new Date(room.rollback_due_at).getTime() > nowMs ? (
+                  <p className="mt-3 text-sm font-semibold text-amber-200">
+                    자동 Rollback까지{" "}
+                    {Math.max(
+                      0,
+                      Math.ceil(
+                        (new Date(room.rollback_due_at).getTime() - nowMs) /
+                          1000,
+                      ),
+                    )}
+                    초
+                  </p>
+                ) : null}
+                {nowMs > 0 &&
+                room.scale_due_at &&
+                new Date(room.scale_due_at).getTime() > nowMs ? (
+                  <p className="mt-2 text-xs text-slate-300">
+                    SCALE 실행까지{" "}
+                    {Math.max(
+                      0,
+                      Math.ceil(
+                        (new Date(room.scale_due_at).getTime() - nowMs) / 1000,
+                      ),
+                    )}
+                    초
+                  </p>
+                ) : null}
               </div>
 
               <div className={cardClass}>
@@ -1060,14 +1247,19 @@ export default function SoloDrill() {
                 <p className="mt-1 text-sm text-slate-600">
                   각 제출마다 새 idempotency key를 생성합니다.
                 </p>
-                <div className="mt-4 grid gap-2 sm:grid-cols-3 md:grid-cols-1">
+                <p className="mt-3 text-xs font-semibold text-slate-700">
+                  As Support, you approve the team&apos;s action.
+                </p>
+                <div className="mt-3 grid gap-2 sm:grid-cols-3 md:grid-cols-1">
                   <button
                     type="button"
                     onClick={() => void sendCommand("rollback")}
                     disabled={commandBusy !== null}
                     className={secondaryButtonClass}
                   >
-                    {commandBusy === "rollback" ? "제출 중..." : "rollback"}
+                    {commandBusy === "rollback"
+                      ? "제출 중..."
+                      : "Rollback · revert latest release"}
                   </button>
                   <button
                     type="button"
@@ -1075,32 +1267,20 @@ export default function SoloDrill() {
                     disabled={commandBusy !== null}
                     className={secondaryButtonClass}
                   >
-                    {commandBusy === "restart" ? "제출 중..." : "restart"}
+                    {commandBusy === "restart"
+                      ? "제출 중..."
+                      : "Restart · reboot servers"}
                   </button>
-                  <div className="flex min-w-0 gap-2">
-                    <label className="sr-only" htmlFor="replicas">
-                      replicas
-                    </label>
-                    <div className="w-20 shrink-0">
-                      <input
-                        id="replicas"
-                        type="number"
-                        min={1}
-                        max={10}
-                        value={replicas}
-                        onChange={(event) => setReplicas(Number(event.target.value))}
-                        className={inputClass}
-                      />
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => void sendCommand("scale")}
-                      disabled={commandBusy !== null}
-                      className={`${secondaryButtonClass} min-w-0 flex-1`}
-                    >
-                      {commandBusy === "scale" ? "제출 중..." : "scale"}
-                    </button>
-                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void sendCommand("scale")}
+                    disabled={commandBusy !== null}
+                    className={secondaryButtonClass}
+                  >
+                    {commandBusy === "scale"
+                      ? "제출 중..."
+                      : "Scale · add servers"}
+                  </button>
                 </div>
                 {lastCommand ? (
                   <p className="mt-3 break-all rounded-xl bg-slate-50 px-3 py-2 text-xs text-slate-500">
@@ -1151,6 +1331,21 @@ export default function SoloDrill() {
                         <p className="mt-1 text-sm leading-6 text-slate-600">
                           {clue.body}
                         </p>
+                        {clue.card?.lines?.length ? (
+                          <div className="mt-3 grid gap-2 rounded-xl bg-slate-50 p-3 text-sm">
+                            {clue.card.lines.map((line) => (
+                              <div
+                                key={line.label}
+                                className="flex flex-wrap justify-between gap-2"
+                              >
+                                <span className="text-slate-600">{line.label}</span>
+                                <span className="font-semibold text-slate-900">
+                                  {line.value}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        ) : null}
                         <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
                           <span className="text-xs text-slate-500">
                             {clue.shared_at
@@ -1203,9 +1398,7 @@ export default function SoloDrill() {
                         </p>
                         {drillMode === "solo" ? (
                           <p className="mt-2 text-xs">
-                            {BOT_SCHEDULE.map(
-                              (bot) => `${bot.name} ${bot.seconds}s`,
-                            ).join(" · ")}
+                            봇 공유와 명령은 서버 RPC가 기록합니다.
                           </p>
                         ) : null}
                       </div>
@@ -1250,29 +1443,33 @@ export default function SoloDrill() {
                         아직 이벤트가 없습니다.
                       </p>
                     ) : (
-                      events.map((event) => (
-                        <div
-                          key={event.seq}
-                          className="flex items-start justify-between gap-3 rounded-xl bg-slate-50 px-3 py-2 text-xs"
-                        >
-                          <div>
-                            <p className="font-semibold text-slate-800">
-                              #{event.seq} {eventLabel(event)}
-                            </p>
-                            <p className="mt-0.5 text-slate-500">
-                              {actorLabel(
-                                event.actor_role,
-                                players,
-                                event.actor_role === myRole ? user?.id : null,
-                                user?.id,
-                              )}
-                            </p>
+                      [...events]
+                        .slice(-8)
+                        .reverse()
+                        .map((event) => (
+                          <div
+                            key={event.seq}
+                            className="flex items-start justify-between gap-3 rounded-xl bg-slate-50 px-3 py-2 text-xs"
+                          >
+                            <div>
+                              <p className="font-semibold text-slate-800">
+                                #{event.seq} {eventLabel(event)}
+                              </p>
+                              <p className="mt-0.5 text-slate-500">
+                                {eventDescription(
+                                  event,
+                                  clues,
+                                  players,
+                                  user?.id,
+                                  myRole,
+                                )}
+                              </p>
+                            </div>
+                            <time className="shrink-0 text-slate-500">
+                              {new Date(event.created_at).toLocaleTimeString("ko-KR")}
+                            </time>
                           </div>
-                          <time className="shrink-0 text-slate-500">
-                            {new Date(event.created_at).toLocaleTimeString("ko-KR")}
-                          </time>
-                        </div>
-                      ))
+                        ))
                     )}
                   </div>
                 </section>
@@ -1287,14 +1484,21 @@ export default function SoloDrill() {
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div>
                   <p className="text-xs font-semibold uppercase tracking-[0.2em] text-slate-500">
-                    Drill complete
+                    Drill complete · {durationLabel}
                   </p>
                   <h2 className="mt-1 text-2xl font-bold sm:text-3xl">
-                    {durationLabel} 드릴 결과
+                    The PDF That Broke Checkout
                   </h2>
-                  <p className="mt-2 text-sm text-slate-600">
-                    {room.code} · state version {room.state_version}
+                  <p className="mt-3 max-w-3xl text-sm leading-6 text-slate-600">
+                    PDF downloads were holding the same database connections that
+                    checkout needed. Each server&apos;s 20 lines were full, even
+                    though the database still had 20 free.
                   </p>
+                  {outcomeMessage(room.scenario_state) ? (
+                    <p className="mt-3 rounded-2xl bg-slate-900 px-4 py-3 text-sm leading-6 text-white">
+                      {outcomeMessage(room.scenario_state)}
+                    </p>
+                  ) : null}
                 </div>
                 <button
                   type="button"
@@ -1305,19 +1509,95 @@ export default function SoloDrill() {
                 </button>
               </div>
 
-              <div className="mt-6 space-y-3">
-                {resultClues.length === 0 ? (
-                  <p className="text-sm text-slate-500">
-                    결과로 표시할 단서가 없습니다.
+              <div className="mt-6 rounded-2xl border border-slate-200 bg-slate-50 p-4 sm:p-5">
+                <p className="text-xs font-semibold uppercase tracking-[0.16em] text-slate-500">
+                  Information-sharing delay
+                </p>
+                <p className="mt-2 text-2xl font-bold tracking-tight sm:text-3xl">
+                  {clueShareStatus(s1Clue, room.ended_at)}
+                </p>
+                <p className="mt-2 text-xs text-slate-500">
+                  Critical Support clue S1 · {room.code}
+                </p>
+              </div>
+
+              <div className="mt-6">
+                <h3 className="text-base font-semibold">Timeline</h3>
+                <div className="mt-3 space-y-2">
+                  {events.length === 0 ? (
+                    <p className="text-sm text-slate-500">
+                      기록된 이벤트가 없습니다.
+                    </p>
+                  ) : (
+                    events.map((event) => (
+                      <div
+                        key={event.seq}
+                        className="flex items-start justify-between gap-3 rounded-xl border border-slate-200 px-3 py-2 text-xs"
+                      >
+                        <div>
+                          <p className="font-semibold text-slate-800">
+                            #{event.seq} {eventLabel(event)}
+                          </p>
+                          <p className="mt-0.5 text-slate-600">
+                            {eventDescription(
+                              event,
+                              clues,
+                              players,
+                              user?.id,
+                              myRole,
+                            )}
+                          </p>
+                        </div>
+                        <time className="shrink-0 text-slate-500">
+                          {new Date(event.created_at).toLocaleTimeString("ko-KR")}
+                        </time>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+
+              <div className="mt-6 rounded-2xl bg-slate-100 p-4 text-sm leading-6 text-slate-700">
+                <p>
+                  Imagine 80 phone lines shared by two departments. PDF requests
+                  stayed on hold for 30–40 seconds, leaving checkout callers
+                  waiting.
+                </p>
+                {scaleExecuted ? (
+                  <p className="mt-2 font-semibold text-slate-900">
+                    Adding more phones didn&apos;t increase the switchboard&apos;s
+                    100-line limit.
                   </p>
-                ) : (
-                  resultClues.map((clue) => (
-                    <article
-                      key={clue.id}
-                      className="grid gap-3 rounded-2xl border border-slate-200 p-4 sm:grid-cols-[1fr_auto]"
-                    >
-                      <div>
-                        <div className="flex flex-wrap items-center gap-2">
+                ) : null}
+              </div>
+
+              {rollbackExecuted && !s1Clue?.shared_at ? (
+                <div className="mt-4 inline-flex rounded-full border border-amber-300 bg-amber-50 px-4 py-2 text-xs font-semibold text-amber-900">
+                  Rollback executed before the customer reports were shared.
+                </div>
+              ) : null}
+            </div>
+
+            <details className={cardClass}>
+              <summary className="cursor-pointer text-base font-semibold">
+                단서 표 · 격리 증명 자세히 보기
+              </summary>
+
+              <div className="mt-5 overflow-x-auto">
+                <table className="w-full min-w-[640px] border-collapse text-left text-sm">
+                  <thead>
+                    <tr className="border-b border-slate-200 text-xs uppercase tracking-wide text-slate-500">
+                      <th className="py-2 pr-3">Clue</th>
+                      <th className="py-2 pr-3">Role</th>
+                      <th className="py-2 pr-3">Text</th>
+                      <th className="py-2">Status</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {resultClues.map((clue) => (
+                      <tr key={clue.id} className="border-b border-slate-100 align-top">
+                        <td className="py-3 pr-3 font-semibold">{clue.title}</td>
+                        <td className="py-3 pr-3">
                           <span
                             className={`rounded-full px-2.5 py-1 text-xs font-semibold ${roleBadgeClass(
                               clue.role,
@@ -1325,45 +1605,67 @@ export default function SoloDrill() {
                           >
                             {clue.role}
                           </span>
-                          <h3 className="font-semibold">{clue.title}</h3>
-                        </div>
-                        <p className="mt-2 text-sm text-slate-600">{clue.body}</p>
-                        <p className="mt-2 text-xs text-slate-500">
-                          공개{" "}
-                          {clue.revealed_at
-                            ? new Date(clue.revealed_at).toLocaleTimeString("ko-KR")
-                            : "-"}
-                          {clue.shared_at
-                            ? ` · 공유 ${new Date(clue.shared_at).toLocaleTimeString("ko-KR")}`
-                            : ""}
-                        </p>
-                      </div>
-                      <div className="rounded-xl bg-slate-50 px-4 py-3 text-left sm:text-right">
-                        <p className="text-xs font-medium text-slate-500">
-                          공유 지연
-                        </p>
-                        <p className="mt-1 text-lg font-bold tabular-nums">
-                          {formatDelay(clue)}
-                        </p>
-                        <p className="mt-1 text-xs text-slate-500">
-                          {clue.shared_at
-                            ? actorLabel(clue.role, players, clue.shared_by, user?.id)
-                            : "shared_at 없음"}
-                        </p>
-                      </div>
-                    </article>
-                  ))
+                        </td>
+                        <td className="py-3 pr-3 leading-6 text-slate-600">
+                          <p>{clue.body}</p>
+                          {clue.card?.lines?.map((line) => (
+                            <p key={line.label} className="mt-1 text-xs font-semibold text-slate-800">
+                              {line.label}: {line.value}
+                            </p>
+                          ))}
+                        </td>
+                        <td className="py-3 text-xs font-medium text-slate-700">
+                          {clueShareStatus(clue, room.ended_at)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              <p className="mt-5 rounded-xl bg-slate-50 px-4 py-3 text-sm font-semibold text-slate-800">
+                Database CPU was only 8%, even as connections filled up.
+              </p>
+
+              <div className="mt-4">
+                <h3 className="text-base font-semibold">Database isolation test</h3>
+                {isolationEvent ? (
+                  <div className="mt-3 overflow-x-auto">
+                    <table className="w-full min-w-[520px] border-collapse text-left text-sm">
+                      <thead>
+                        <tr className="border-b border-slate-200 text-xs uppercase tracking-wide text-slate-500">
+                          <th className="py-2 pr-3">Session</th>
+                          <th className="py-2 pr-3">Clue</th>
+                          <th className="py-2 pr-3">Rows returned</th>
+                          <th className="py-2">Event</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        <tr>
+                          <td className="py-3 pr-3">Support</td>
+                          <td className="py-3 pr-3">I2</td>
+                          <td className="py-3 pr-3 font-semibold">
+                            {isolationEvent.payload?.rows ?? 0}
+                          </td>
+                          <td className="py-3 text-xs text-slate-500">
+                            #{isolationEvent.seq} ·{" "}
+                            {new Date(isolationEvent.created_at).toLocaleTimeString("ko-KR")}
+                          </td>
+                        </tr>
+                      </tbody>
+                    </table>
+                    <p className="mt-2 break-all rounded-xl bg-slate-50 px-3 py-2 text-xs text-slate-500">
+                      events: {JSON.stringify(isolationEvent.payload)}
+                    </p>
+                  </div>
+                ) : (
+                  <p className="mt-2 text-sm text-slate-500">
+                    격리 증명은 드릴 종료 전에 실행되지 않았습니다.
+                  </p>
                 )}
               </div>
 
-              <p className="mt-4 text-xs leading-5 text-slate-500">
-                RLS로 볼 수 있는 단서만 표시됩니다. 다른 역할의 미공유 단서는
-                결과에도 포함되지 않습니다.
-              </p>
-            </div>
-
-            <div className="grid gap-4 md:grid-cols-2">
-              <section className={cardClass}>
+              <div className="mt-5">
                 <h3 className="text-base font-semibold">RLS 증명 패널</h3>
                 <p className="mt-1 text-sm leading-6 text-slate-600">
                   같은 방의 다른 역할이 아직 공유하지 않은 단서를 Data API로
@@ -1373,14 +1675,13 @@ export default function SoloDrill() {
                   type="button"
                   onClick={() => void checkRlsProof()}
                   disabled={proofBusy}
-                  className={`${primaryButtonClass} mt-4 w-full sm:w-auto`}
+                  className={`${primaryButtonClass} mt-3 w-full sm:w-auto`}
                 >
                   {proofBusy ? "조회 중..." : "다른 역할 미공유 단서 조회"}
                 </button>
-
                 {proof ? (
                   <div
-                    className={`mt-4 rounded-2xl border px-4 py-3 text-sm ${
+                    className={`mt-3 rounded-2xl border px-4 py-3 text-sm ${
                       proof.count === 0
                         ? "border-emerald-200 bg-emerald-50 text-emerald-800"
                         : "border-rose-200 bg-rose-50 text-rose-800"
@@ -1390,49 +1691,16 @@ export default function SoloDrill() {
                       {proof.count} rows · {proof.checkedAt}
                     </p>
                     <p className="mt-1 text-xs opacity-80">
-                      query: role != {myRole ?? "infra"} AND shared_at IS NULL
+                      query: role != {myRole ?? "support"} AND shared_at IS NULL
                     </p>
-                    {proof.count > 0 ? (
-                      <ul className="mt-2 space-y-1 text-xs">
-                        {proof.rows.map((row) => (
-                          <li key={row.id}>
-                            {row.role}: {row.title}
-                          </li>
-                        ))}
-                      </ul>
-                    ) : null}
                   </div>
                 ) : null}
-              </section>
+              </div>
+            </details>
 
-              <section className={cardClass}>
-                <h3 className="text-base font-semibold">세션 요약</h3>
-                <dl className="mt-4 grid grid-cols-2 gap-3 text-sm">
-                  <div className="rounded-xl bg-slate-50 p-3">
-                    <dt className="text-xs text-slate-500">방 코드</dt>
-                    <dd className="mt-1 font-semibold">{room.code}</dd>
-                  </div>
-                  <div className="rounded-xl bg-slate-50 p-3">
-                    <dt className="text-xs text-slate-500">공유된 단서</dt>
-                    <dd className="mt-1 font-semibold">
-                      {clues.filter((clue) => clue.shared_at).length}
-                    </dd>
-                  </div>
-                  <div className="rounded-xl bg-slate-50 p-3">
-                    <dt className="text-xs text-slate-500">이벤트</dt>
-                    <dd className="mt-1 font-semibold">{events.length}</dd>
-                  </div>
-                  <div className="rounded-xl bg-slate-50 p-3">
-                    <dt className="text-xs text-slate-500">내 역할</dt>
-                    <dd className="mt-1 font-semibold">{myRole ?? "-"}</dd>
-                  </div>
-                </dl>
-                <p className="mt-4 text-xs leading-5 text-slate-500">
-                  {drillMode === "solo"
-                    ? "봇 공유는 서버 RPC가 실제 DB에 기록한 결과이며, 클라이언트 타이머로 표시만 하지 않습니다."
-                    : "3인 드릴은 3명이 모이면 서버 RPC가 방을 시작하고 단서 공개 시간을 계산합니다."}
-                </p>
-              </section>
+            <div className="rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm font-semibold text-emerald-900">
+              A feature switch could let the team disable PDF downloads without
+              rolling back the entire release.
             </div>
           </section>
         ) : null}

@@ -517,16 +517,20 @@ testCase('positive', 'solo room: create_solo_room seeds players, clues, and scal
   if (players.length !== 3) throw new Error(`solo player count -> ${players.length}`)
   const human = players.find((p) => p.user_id === userClients.e.id)
   const bots = players.filter((p) => p.user_id === null)
-  if (human?.role !== 'infra' || !human.display_name) throw new Error(`solo human -> ${JSON.stringify(human)}`)
-  expectSet(bots.map((b) => b.role), ['app', 'support'], 'solo bot roles')
+  if (human?.role !== 'support' || !human.display_name) throw new Error(`solo human -> ${JSON.stringify(human)}`)
+  expectSet(bots.map((b) => b.role), ['infra', 'app'], 'solo bot roles')
   if (bots.some((b) => !b.display_name)) throw new Error(`solo bot display names -> ${JSON.stringify(bots)}`)
 
   const clueData = await ok(
-    admin.from('clues').select('role,reveal_offset_seconds,revealed_at').eq('room_id', soloRoom.id),
+    admin.from('clues').select('role,title,reveal_offset_seconds,revealed_at,card').eq('room_id', soloRoom.id),
     'admin solo clues select',
   )
   const soloClues = rows(clueData)
-  if (soloClues.length !== 6) throw new Error(`solo clue count -> ${soloClues.length}`)
+  if (soloClues.length !== 8) throw new Error(`solo clue count -> ${soloClues.length}`)
+  expectSet(soloClues.map((c) => c.title), ['I1', 'I2', 'I3', 'A1', 'A2', 'A3', 'S1', 'S2'], 'solo clue keys')
+  expectSet(soloClues.map((c) => Number(c.reveal_offset_seconds)), [0, 80, 176, 0, 112, 144, 48, 112], 'solo clue offsets')
+  const s1 = soloClues.find((c) => c.title === 'S1')
+  if (!s1?.card?.lines || s1.card.lines.length !== 2) throw new Error(`S1 card -> ${JSON.stringify(s1?.card)}`)
   const startedMs = new Date(soloRoom.started_at).getTime()
   for (const c of soloClues) {
     const actual = new Date(c.revealed_at).getTime()
@@ -535,47 +539,43 @@ testCase('positive', 'solo room: create_solo_room seeds players, clues, and scal
       throw new Error(`revealed_at mismatch -> ${JSON.stringify(c)}, expected ${new Date(expected).toISOString()}`)
     }
   }
-  expectSet(await visibleClueTitles(userClients.e, clue.soloRoomId), ['Solo Infra 1'], 'E solo visible clues')
+  expectSet(await visibleClueTitles(userClients.e, clue.soloRoomId), [], 'E solo visible clues at start')
 })
 
-testCase('positive', 'solo room: run_solo_bot_shares shares due bot clues once and emits events', async () => {
-  const clueData = await ok(
-    admin.from('clues').select('id,role,title,reveal_offset_seconds,shared_at,shared_by').eq('room_id', clue.soloRoomId),
-    'admin solo bot clues select',
+testCase('positive', 'solo room: run_solo_bot_script shares A1/I1 and is idempotent', async () => {
+  await ok(
+    admin.from('rooms').update({ started_at: new Date(Date.now() - 5_000).toISOString() }).eq('id', clue.soloRoomId).select('id'),
+    'admin solo room rewind 5s',
   )
-  const botClues = rows(clueData).filter((c) => c.role !== 'infra')
-  const dueBotClues = botClues.filter((c) => Number(c.reveal_offset_seconds) === 0)
-  if (dueBotClues.length !== 2) throw new Error(`due bot clues -> ${JSON.stringify(dueBotClues)}`)
 
   await ok(
-    admin.from('rooms').update({ started_at: new Date(Date.now() - 31_000).toISOString() }).eq('id', clue.soloRoomId).select('id'),
-    'admin solo room rewind',
+    userClients.e.client.rpc('run_solo_bot_script', { p_room_id: clue.soloRoomId }),
+    'E run_solo_bot_script first',
   )
+  const firstEvents = await eventSeqList(admin, clue.soloRoomId)
+  expectSet(firstEvents.map((e) => e.type), ['clue_shared', 'clue_shared'], 'bot early event types')
+  const sharedKeys = new Set()
+  for (const ev of firstEvents) {
+    if (Number(ev.payload?.clue_id) > 0) sharedKeys.add(Number(ev.payload.clue_id))
+  }
+  if (sharedKeys.size !== 2) throw new Error(`bot early shared clue ids -> ${[...sharedKeys]}`)
 
-  const first = rows(await ok(
-    userClients.e.client.rpc('run_solo_bot_shares', { p_room_id: clue.soloRoomId }),
-    'E run_solo_bot_shares first',
+  const sharedRows = rows(await ok(
+    admin.from('clues').select('title,shared_by,shared_at').eq('room_id', clue.soloRoomId).not('shared_at', 'is', null),
+    'admin solo early shared clues',
   ))
-  if (first.length !== 2) throw new Error(`bot share count -> ${first.length}`)
-  const byRole = Object.fromEntries(first.map((c) => [c.role, c]))
-  if (byRole.app?.shared_by !== 'bot:app' || byRole.support?.shared_by !== 'bot:support') {
-    throw new Error(`bot shared_by -> ${JSON.stringify(first)}`)
+  const byTitle = Object.fromEntries(sharedRows.map((c) => [c.title, c]))
+  if (byTitle.A1?.shared_by !== 'bot:app' || byTitle.I1?.shared_by !== 'bot:infra') {
+    throw new Error(`bot early shared_by -> ${JSON.stringify(sharedRows)}`)
   }
 
-  const firstEvents = await eventSeqList(admin, clue.soloRoomId)
-  if (firstEvents.length !== 2) throw new Error(`bot event count -> ${firstEvents.length}`)
-  expectSet(firstEvents.map((e) => e.actor_role), ['app', 'support'], 'bot event actors')
-  if (firstEvents.some((e) => e.type !== 'clue_shared')) throw new Error('bot event type mismatch')
+  await ok(
+    userClients.e.client.rpc('run_solo_bot_script', { p_room_id: clue.soloRoomId }),
+    'E run_solo_bot_script replay',
+  )
+  if ((await eventSeqList(admin, clue.soloRoomId)).length !== 2) throw new Error('bot script replay inserted an event')
 
-  const second = rows(await ok(
-    userClients.e.client.rpc('run_solo_bot_shares', { p_room_id: clue.soloRoomId }),
-    'E run_solo_bot_shares replay',
-  ))
-  if (second.length !== 0) throw new Error(`bot replay shared again -> ${JSON.stringify(second)}`)
-  if ((await eventSeqList(admin, clue.soloRoomId)).length !== 2) throw new Error('bot replay inserted an event')
-
-  const visible = await visibleClueTitles(userClients.e, clue.soloRoomId)
-  expectSet(visible, ['Solo Infra 1', 'Solo App 1', 'Solo Support 1'], 'E after bot shares')
+  expectSet(await visibleClueTitles(userClients.e, clue.soloRoomId), ['I1', 'A1'], 'E after early bot shares')
 })
 
 testCase('negative', 'solo room: run_solo_bot_shares rejects outsiders and anon', async () => {
@@ -624,9 +624,10 @@ testCase('positive', 'team room: create_room creates a waiting room with code, r
     admin.from('clues').select('role,title,reveal_offset_seconds,revealed_at').eq('room_id', teamRoom.id),
     'admin team clues select',
   ))
-  if (teamClues.length !== 6) throw new Error(`team clue count -> ${teamClues.length}`)
+  if (teamClues.length !== 8) throw new Error(`team clue count -> ${teamClues.length}`)
   if (teamClues.some((c) => c.revealed_at !== null)) throw new Error('waiting room clues have revealed_at')
-  expectSet(teamClues.map((c) => Number(c.reveal_offset_seconds)), [0, 0, 0, 480, 800, 1600], 'team clue offsets')
+  expectSet(teamClues.map((c) => c.title), ['I1', 'I2', 'I3', 'A1', 'A2', 'A3', 'S1', 'S2'], 'team clue keys')
+  expectSet(teamClues.map((c) => Number(c.reveal_offset_seconds)), [0, 80, 176, 0, 112, 144, 48, 112], 'team clue offsets')
   expectSet(await visibleClueTitles(userClients.a, clue.teamRoomId), [], 'A waiting clues')
 })
 
@@ -705,9 +706,9 @@ testCase('positive', 'team room: third player starts room and computes reveal ti
     }
   }
 
-  expectSet(await visibleClueTitles(userClients.a, clue.teamRoomId), ['Solo Infra 1'], 'A started clues')
-  expectSet(await visibleClueTitles(userClients.b, clue.teamRoomId), ['Solo App 1'], 'B started clues')
-  expectSet(await visibleClueTitles(userClients.c, clue.teamRoomId), ['Solo Support 1'], 'C started clues')
+  expectSet(await visibleClueTitles(userClients.a, clue.teamRoomId), ['I1'], 'A started clues')
+  expectSet(await visibleClueTitles(userClients.b, clue.teamRoomId), ['A1'], 'B started clues')
+  expectSet(await visibleClueTitles(userClients.c, clue.teamRoomId), [], 'C started clues')
 })
 
 testCase('negative', 'team room: join_room rejects a full/running room', async () => {
@@ -718,6 +719,74 @@ testCase('negative', 'team room: join_room rejects a full/running room', async (
       p_role: 'infra',
     }),
     'D join running team room',
+  )
+})
+
+testCase('positive', 'scenario v3: Support isolation proof is 0 rows and debrief unlocks only for members after end', async () => {
+  await ok(
+    admin.from('rooms').update({ started_at: new Date(Date.now() - 13_000).toISOString() }).eq('id', clue.soloRoomId).select('id'),
+    'admin solo room rewind 13s',
+  )
+  await ok(
+    admin.from('clues').update({ revealed_at: new Date(Date.now() - 1_000).toISOString() }).eq('room_id', clue.soloRoomId).eq('title', 'I2').select('id'),
+    'admin I2 reveal',
+  )
+
+  const proof = await ok(
+    userClients.e.client.rpc('solo_isolation_proof', { p_room_id: clue.soloRoomId }),
+    'E solo_isolation_proof',
+  )
+  if (Number(proof) !== 0) throw new Error(`Support I2 isolation proof -> ${proof}`)
+
+  const recorded = row(await ok(
+    userClients.e.client.rpc('record_solo_isolation_proof', { p_room_id: clue.soloRoomId, p_rows: 0 }),
+    'E record_solo_isolation_proof',
+  ))
+  if (recorded?.type !== 'isolation_proof' || Number(recorded?.payload?.rows) !== 0) {
+    throw new Error(`isolation proof event -> ${JSON.stringify(recorded)}`)
+  }
+
+  const finished = row(await ok(
+    userClients.e.client.rpc('finish_drill', { p_room_id: clue.soloRoomId }),
+    'E finish_drill',
+  ))
+  if (finished?.status !== 'ended' || !finished?.ended_at) {
+    throw new Error(`finished solo room -> ${JSON.stringify(finished)}`)
+  }
+
+  const debriefTitles = await visibleClueTitles(userClients.e, clue.soloRoomId)
+  expectSet(debriefTitles, ['I1', 'I2', 'I3', 'A1', 'A2', 'A3', 'S1', 'S2'], 'E debrief clues')
+  expectSet(await visibleClueTitles(userClients.d, clue.soloRoomId), [], 'D outsider debrief clues')
+})
+
+testCase('positive', 'scenario v3: submit_drill_command records rollback and ends the room', async () => {
+  const event = row(await ok(
+    userClients.a.client.rpc('submit_drill_command', {
+      p_room_id: clue.teamRoomId,
+      p_type: 'rollback',
+      p_idempotency_key: `drill-rollback-${suffix}`,
+      p_payload: {},
+    }),
+    'A submit_drill_command rollback',
+  ))
+  if (event?.type !== 'rollback' || event?.actor_role !== 'infra') {
+    throw new Error(`drill rollback event -> ${JSON.stringify(event)}`)
+  }
+  const room = row(await ok(
+    admin.from('rooms').select('status,scenario_state,ended_at').eq('id', clue.teamRoomId),
+    'admin team room after rollback',
+  ))
+  if (room?.status !== 'ended' || room?.scenario_state !== 'RESOLVED' || !room?.ended_at) {
+    throw new Error(`team room after rollback -> ${JSON.stringify(room)}`)
+  }
+  await expectError(
+    userClients.b.client.rpc('submit_drill_command', {
+      p_room_id: clue.teamRoomId,
+      p_type: 'restart',
+      p_idempotency_key: `drill-after-end-${suffix}`,
+      p_payload: {},
+    }),
+    'B command after end',
   )
 })
 
