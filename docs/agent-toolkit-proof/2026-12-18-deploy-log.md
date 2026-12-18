@@ -137,3 +137,30 @@ aws service-quotas request-service-quota-increase --region us-east-2 --service-c
   - `L-57ECCF23` Max concurrent deployments per account: `0.0`
 - AWS default quota values returned by `get-aws-default-service-quota`: apps `25.0`, backends `2.0`, branches `10.0`, concurrent deployments `5.0`.
 - No quota values changed; all four remain at `0.0`.
+
+## AWS Support case attempts
+
+Command (run to select the appropriate service code and category for an account/quota issue):
+
+```bash
+aws support describe-services --region us-east-1 --output json
+```
+
+Result:
+
+```text
+aws: [ERROR]: An error occurred (SubscriptionRequiredException) when calling the DescribeServices operation: Amazon Web Services Premium Support Subscription is required to use this service.
+```
+
+- **Case ID: none.** No Support case was created; a case ID does not exist.
+- `aws support describe-services` is unavailable on this account because it requires a paid AWS Premium Support subscription, so the service/category codes could not be retrieved through the API and `aws support create-case` could not be used.
+- Per the aws-amplify skill (`references/troubleshooting.md`), the free Basic support plan cannot open a support case; without a paid support plan, an issue report is the available path.
+- Additional quota evidence for the case:
+  - `aws service-quotas list-service-quotas --service-code amplifygen3 --region <region>` returned `Max apps per account` (`L-437F4782`, adjustable) = `0.0` in `us-east-1`, `us-west-2`, `eu-west-1`, and `us-east-2`; default is `25.0`.
+  - `ap-northeast-2` returned `NoSuchResourceException`: Amplify Gen 3 quotas are not available in that Region.
+- Next action: use an account with a paid AWS Support plan (or create the case through the AWS Support Center console if available), using the prepared case details below.
+
+Prepared case details:
+
+- Subject: `Amplify Gen 3 quotas are 0 in all regions - cannot create first app`
+- Body: New account, Amplify Basic plan activated 2026-12-17. No apps exist in any region checked. `amplifygen3` Max apps quota (`L-437F4782`) is applied as `0.0` in `us-east-2`, `us-east-1`, `us-west-2`, and `eu-west-1` (default `25`); Max backends (`L-738850BC`), Max branches (`L-20CC3CA3`), and Max concurrent deployments (`L-57ECCF23`) are also `0.0` in `us-east-2`. Creating an app via CLI (`aws amplifygen3 deploy`) and via the Gen3 console both fail with "You've reached the maximum number of apps for your account." Service Quotas increase requests were rejected. Please enable/apply the default Amplify Gen 3 quotas for this account, at least in `us-east-2`.
