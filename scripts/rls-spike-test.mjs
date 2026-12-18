@@ -60,6 +60,17 @@ const password = `Fogdrill-${suffix}-Aa1!`
 const userClients = {}
 const userIds = []
 const roomIds = []
+let keyCounter = 0
+const commandKey = (label) => `${label}-${++keyCounter}-${suffix}`
+
+function commandRpc(user, roomId, type, payload = {}, idempotencyKey = commandKey(type)) {
+  return user.client.rpc('submit_command', {
+    p_room_id: roomId,
+    p_type: type,
+    p_idempotency_key: idempotencyKey,
+    p_payload: payload,
+  })
+}
 
 async function createTestUser(label) {
   const email = `fogdrill-rls-${label}-${suffix}@example.com`
@@ -98,7 +109,7 @@ async function visibleClueTitles(user, roomId) {
 
 async function eventSeqList(client, roomId) {
   const data = await ok(
-    client.from('events').select('id,room_id,seq,type,actor_role,payload,created_at').eq('room_id', roomId).order('seq'),
+    client.from('events').select('id,room_id,seq,type,actor_role,payload,idempotency_key,created_at').eq('room_id', roomId).order('seq'),
     'events select',
   )
   return rows(data)
@@ -248,6 +259,19 @@ testCase('positive', 'clues: share_clue is idempotent for shared_at/shared_by', 
   }
 })
 
+testCase('positive', 'clues: share_clue emits clue_shared event without the clue body', async () => {
+  const events = await eventSeqList(admin, clue.roomId)
+  if (events.length !== 1) throw new Error(`clue_shared event count -> ${events.length}`)
+  const ev = events[0]
+  if (Number(ev.seq) !== 1 || ev.type !== 'clue_shared' || ev.actor_role !== 'app') {
+    throw new Error(`clue_shared event -> ${JSON.stringify(ev)}`)
+  }
+  const payload = ev.payload ?? {}
+  expectSet(Object.keys(payload), ['clue_id'], 'clue_shared payload keys')
+  if (Number(payload.clue_id) !== clue.appForShare) throw new Error(`clue_shared payload -> ${JSON.stringify(payload)}`)
+  if ('body' in payload || 'title' in payload) throw new Error('clue body leaked into event payload')
+})
+
 testCase('positive', 'clues: shared clues become visible to other roles', async () => {
   expectSet(await visibleClueTitles(userClients.a, clue.roomId), ['app-for-share', 'infra-now'], 'A after share')
   expectSet(await visibleClueTitles(userClients.c, clue.roomId), ['app-for-share', 'support-now'], 'C after share')
@@ -270,34 +294,51 @@ testCase('negative', 'clues: direct shared_at/shared_by update is refused', asyn
 
 testCase('positive', 'events: a member submits a command and actor_role comes from players', async () => {
   const data = await ok(
-    userClients.a.client.rpc('submit_command', {
-      p_room_id: clue.roomId,
-      p_type: 'restart',
-      p_payload: { actor_role: 'support', state_version: 999, reason: 'spike' },
-    }),
+    commandRpc(userClients.a, clue.roomId, 'restart', {}, commandKey('restart-a')),
     'A submit_command restart',
   )
   const ev = row(data)
-  if (Number(ev?.seq) !== 1 || ev?.type !== 'restart' || ev?.actor_role !== 'infra') {
-    throw new Error(`first event -> ${JSON.stringify(ev)}`)
+  if (Number(ev?.seq) !== 2 || ev?.type !== 'restart' || ev?.actor_role !== 'infra') {
+    throw new Error(`first command event -> ${JSON.stringify(ev)}`)
   }
-  if (ev?.payload?.actor_role !== 'support' || ev?.payload?.state_version !== 999) {
-    throw new Error(`payload not preserved -> ${JSON.stringify(ev?.payload)}`)
+  if (JSON.stringify(ev?.payload) !== '{}') {
+    throw new Error(`empty payload not preserved -> ${JSON.stringify(ev?.payload)}`)
   }
   clue.firstEventId = ev.id
 })
 
 testCase('positive', 'events: seq increases across different actor roles', async () => {
   const b = row(await ok(
-    userClients.b.client.rpc('submit_command', { p_room_id: clue.roomId, p_type: 'rollback', p_payload: {} }),
+    commandRpc(userClients.b, clue.roomId, 'rollback', {}, commandKey('rollback-b')),
     'B submit_command rollback',
   ))
   const c = row(await ok(
-    userClients.c.client.rpc('submit_command', { p_room_id: clue.roomId, p_type: 'scale', p_payload: {} }),
+    commandRpc(userClients.c, clue.roomId, 'scale', { replicas: 2 }, commandKey('scale-c')),
     'C submit_command scale',
   ))
-  if (Number(b?.seq) !== 2 || b?.actor_role !== 'app') throw new Error(`B event -> ${JSON.stringify(b)}`)
-  if (Number(c?.seq) !== 3 || c?.actor_role !== 'support') throw new Error(`C event -> ${JSON.stringify(c)}`)
+  if (Number(b?.seq) !== 3 || b?.actor_role !== 'app') throw new Error(`B event -> ${JSON.stringify(b)}`)
+  if (Number(c?.seq) !== 4 || c?.actor_role !== 'support') throw new Error(`C event -> ${JSON.stringify(c)}`)
+  if (Number(c?.payload?.replicas) !== 2) throw new Error(`scale payload -> ${JSON.stringify(c?.payload)}`)
+})
+
+testCase('positive', 'events: reusing an idempotency key returns the existing event', async () => {
+  const idemKey = `idem-${suffix}`
+  const first = row(await ok(
+    commandRpc(userClients.a, clue.roomId, 'restart', {}, idemKey),
+    'A idempotent first',
+  ))
+  const second = row(await ok(
+    commandRpc(userClients.a, clue.roomId, 'restart', {}, idemKey),
+    'A idempotent replay',
+  ))
+  if (Number(first?.seq) !== 5 || first?.idempotency_key !== idemKey) {
+    throw new Error(`idempotent first -> ${JSON.stringify(first)}`)
+  }
+  if (second?.id !== first?.id || Number(second?.seq) !== Number(first?.seq)) {
+    throw new Error(`idempotent replay -> ${JSON.stringify(second)} vs ${JSON.stringify(first)}`)
+  }
+  if ((await eventSeqList(admin, clue.roomId)).length !== 5) throw new Error('idempotent replay inserted an event')
+  if (await roomStateVersion(clue.roomId) !== 4) throw new Error('idempotent replay incremented state_version')
 })
 
 testCase('positive', 'events: concurrent commands are serialized by the room lock', async () => {
@@ -310,46 +351,87 @@ testCase('positive', 'events: concurrent commands are serialized by the room loc
     [userClients.c, 'restart'],
   ]
   const results = await Promise.all(calls.map(([u, type]) =>
-    ok(u.client.rpc('submit_command', { p_room_id: clue.roomId, p_type: type, p_payload: { concurrent: true } })),
+    ok(commandRpc(u, clue.roomId, type, {}, commandKey(`concurrent-${type}`))),
   ))
   const seqs = results.map((r) => Number(row(r)?.seq)).sort((x, y) => x - y)
-  expectSet(seqs, [4, 5, 6, 7, 8, 9], 'concurrent seqs')
-  if (await roomStateVersion(clue.roomId) !== 9) {
+  expectSet(seqs, [6, 7, 8, 9, 10, 11], 'concurrent seqs')
+  if (await roomStateVersion(clue.roomId) !== 10) {
     throw new Error(`state_version -> ${await roomStateVersion(clue.roomId)}`)
   }
 })
 
+testCase('negative', 'events: submit_command requires rooms.status = running', async () => {
+  await ok(admin.from('rooms').update({ status: 'lobby' }).eq('id', clue.roomId).select('id'), 'admin room pause')
+  try {
+    await expectError(
+      commandRpc(userClients.a, clue.roomId, 'restart', {}, commandKey('not-running')),
+      'A command while lobby',
+    )
+  } finally {
+    await ok(admin.from('rooms').update({ status: 'running' }).eq('id', clue.roomId).select('id'), 'admin room resume')
+  }
+  if ((await eventSeqList(admin, clue.roomId)).length !== 11) throw new Error('event was inserted while not running')
+  if (await roomStateVersion(clue.roomId) !== 10) throw new Error('state_version changed while not running')
+})
+
 testCase('negative', 'events: invalid command type is refused', async () => {
   await expectError(
-    userClients.a.client.rpc('submit_command', { p_room_id: clue.roomId, p_type: 'deploy', p_payload: {} }),
+    commandRpc(userClients.a, clue.roomId, 'deploy', {}, commandKey('invalid-type')),
     'A invalid command',
   )
-  if ((await eventSeqList(admin, clue.roomId)).length !== 9) throw new Error('event was inserted')
+  if ((await eventSeqList(admin, clue.roomId)).length !== 11) throw new Error('event was inserted')
 })
 
 testCase('negative', 'events: non-member and anon submit_command are refused', async () => {
   await expectError(
-    userClients.d.client.rpc('submit_command', { p_room_id: clue.roomId, p_type: 'restart', p_payload: {} }),
+    commandRpc(userClients.d, clue.roomId, 'restart', {}, commandKey('nonmember')),
     'D submit_command',
   )
   await expectError(
-    anon.rpc('submit_command', { p_room_id: clue.roomId, p_type: 'restart', p_payload: {} }),
+    anon.rpc('submit_command', {
+      p_room_id: clue.roomId,
+      p_type: 'restart',
+      p_idempotency_key: commandKey('anon'),
+      p_payload: {},
+    }),
     'anon submit_command',
   )
-  if ((await eventSeqList(admin, clue.roomId)).length !== 9) throw new Error('event was inserted')
+  if ((await eventSeqList(admin, clue.roomId)).length !== 11) throw new Error('event was inserted')
 })
 
 testCase('negative', 'events: non-object payload is refused', async () => {
   await expectError(
-    userClients.a.client.rpc('submit_command', { p_room_id: clue.roomId, p_type: 'scale', p_payload: [] }),
+    commandRpc(userClients.a, clue.roomId, 'scale', [], commandKey('array-payload')),
     'A array payload',
   )
-  if ((await eventSeqList(admin, clue.roomId)).length !== 9) throw new Error('event was inserted')
+  if ((await eventSeqList(admin, clue.roomId)).length !== 11) throw new Error('event was inserted')
+})
+
+testCase('negative', 'events: payload keys are restricted per command', async () => {
+  await expectError(
+    commandRpc(userClients.a, clue.roomId, 'scale', { replicas: 2, extra: true }, commandKey('scale-extra')),
+    'A scale extra key',
+  )
+  await expectError(
+    commandRpc(userClients.a, clue.roomId, 'restart', { reason: 'nope' }, commandKey('restart-key')),
+    'A restart key',
+  )
+  await expectError(
+    commandRpc(userClients.a, clue.roomId, 'rollback', { steps: 1 }, commandKey('rollback-key')),
+    'A rollback key',
+  )
+  await expectError(
+    commandRpc(userClients.a, clue.roomId, 'restart', { actor_role: 'support' }, commandKey('actor-spoof')),
+    'A actor_role spoof',
+  )
+  if ((await eventSeqList(admin, clue.roomId)).length !== 11) throw new Error('event was inserted')
+  if (await roomStateVersion(clue.roomId) !== 10) throw new Error('state_version changed')
 })
 
 testCase('positive', 'events: room members read the event log', async () => {
   const events = await eventSeqList(userClients.a.client, clue.roomId)
-  expectSet(events.map((e) => Number(e.seq)), [1, 2, 3, 4, 5, 6, 7, 8, 9], 'A event seqs')
+  expectSet(events.map((e) => Number(e.seq)), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], 'A event seqs')
+  if (events[0]?.type !== 'clue_shared') throw new Error(`first event type -> ${events[0]?.type}`)
 })
 
 testCase('negative', 'events: an outsider cannot read the room event log', async () => {
@@ -377,7 +459,7 @@ testCase('negative', 'events: direct client insert/update/delete are refused', a
     'A direct event delete',
   )
   const events = await eventSeqList(admin, clue.roomId)
-  if (events.length !== 9) throw new Error(`event count changed -> ${events.length}`)
+  if (events.length !== 11) throw new Error(`event count changed -> ${events.length}`)
   if (events.find((e) => e.id === clue.firstEventId)?.type !== 'restart') throw new Error('first event mutated')
 })
 
@@ -403,6 +485,59 @@ testCase('negative', 'defense in depth: admin triggers still block role/share/ev
   if (first?.type !== 'restart') throw new Error('admin event update mutated event')
 })
 
+testCase('negative', 'solo room: create_solo_room rejects a different or signed-out caller', async () => {
+  await expectError(
+    userClients.e.client.rpc('create_solo_room', { p_user_id: userClients.a.id }),
+    'E create_solo_room for A',
+  )
+  await expectError(
+    anon.rpc('create_solo_room', { p_user_id: userClients.e.id }),
+    'anon create_solo_room',
+  )
+})
+
+testCase('positive', 'solo room: create_solo_room seeds players, clues, and scaled reveal times', async () => {
+  const roomData = await ok(
+    userClients.e.client.rpc('create_solo_room', { p_user_id: userClients.e.id }),
+    'E create_solo_room',
+  )
+  const soloRoom = row(roomData)
+  if (!soloRoom?.id) throw new Error(`solo room -> ${JSON.stringify(soloRoom)}`)
+  roomIds.push(soloRoom.id)
+  clue.soloRoomId = Number(soloRoom.id)
+  if (soloRoom.scenario_id !== 'solo' || soloRoom.status !== 'running' || Number(soloRoom.time_scale) !== 8 || Number(soloRoom.state_version) !== 0) {
+    throw new Error(`solo room fields -> ${JSON.stringify(soloRoom)}`)
+  }
+
+  const playerData = await ok(
+    admin.from('players').select('user_id,role,display_name').eq('room_id', soloRoom.id),
+    'admin solo players select',
+  )
+  const players = rows(playerData)
+  if (players.length !== 3) throw new Error(`solo player count -> ${players.length}`)
+  const human = players.find((p) => p.user_id === userClients.e.id)
+  const bots = players.filter((p) => p.user_id === null)
+  if (human?.role !== 'infra' || !human.display_name) throw new Error(`solo human -> ${JSON.stringify(human)}`)
+  expectSet(bots.map((b) => b.role), ['app', 'support'], 'solo bot roles')
+  if (bots.some((b) => !b.display_name)) throw new Error(`solo bot display names -> ${JSON.stringify(bots)}`)
+
+  const clueData = await ok(
+    admin.from('clues').select('role,reveal_offset_seconds,revealed_at').eq('room_id', soloRoom.id),
+    'admin solo clues select',
+  )
+  const soloClues = rows(clueData)
+  if (soloClues.length !== 6) throw new Error(`solo clue count -> ${soloClues.length}`)
+  const startedMs = new Date(soloRoom.started_at).getTime()
+  for (const c of soloClues) {
+    const actual = new Date(c.revealed_at).getTime()
+    const expected = startedMs + (Number(c.reveal_offset_seconds) / 8) * 1000
+    if (Math.abs(actual - expected) > 5) {
+      throw new Error(`revealed_at mismatch -> ${JSON.stringify(c)}, expected ${new Date(expected).toISOString()}`)
+    }
+  }
+  expectSet(await visibleClueTitles(userClients.e, clue.soloRoomId), ['Solo Infra 1'], 'E solo visible clues')
+})
+
 console.log(`Backend: ${url} (${localMode ? 'local' : 'deployed'})`)
 console.log(`Case manifest: ${cases.filter((c) => c.kind === 'positive').length} positive, ${cases.filter((c) => c.kind === 'negative').length} negative`)
 for (const c of cases) console.log(`  [${c.kind}] ${c.name}`)
@@ -415,11 +550,12 @@ try {
   await createTestUser('b')
   await createTestUser('c')
   await createTestUser('d')
+  await createTestUser('e')
 
   const roomRows = await ok(
     admin.from('rooms').insert([
-      { code: `RLS-${suffix}-MAIN`, scenario_id: 'rls-spike', status: 'active' },
-      { code: `RLS-${suffix}-OTHER`, scenario_id: 'rls-spike-other', status: 'active' },
+      { code: `RLS-${suffix}-MAIN`, scenario_id: 'rls-spike', status: 'running' },
+      { code: `RLS-${suffix}-OTHER`, scenario_id: 'rls-spike-other', status: 'running' },
     ]).select('id'),
     'admin rooms insert',
   )

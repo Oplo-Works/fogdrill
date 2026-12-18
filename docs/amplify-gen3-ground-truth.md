@@ -25,16 +25,26 @@
 |---|---|---|
 | 2026-12-18 | `nohup aws amplifygen3 local run > /tmp/fogdrill-local-run.log 2>&1 &` | local backend image `1.2.1` (`sha256:760a68b281f797d8b518916d68cfd2ca5e664f8bb1f0aa50ecfbd3a037a15f72`) 실행, endpoint `http://localhost:3001`, publishable key `hpk_v1.local`, DB healthy, auth healthy, Next.js dev server ready. |
 | 2026-12-18 | `aws amplifygen3 local migration create --description "create fogdrill rls spike schema and rpcs"` | 생성 파일: `migrations/20261218181143_create_fogdrill_rls_spike_schema_and_rpcs.sql`. |
-| 2026-12-18 | `aws amplifygen3 local migration apply` | `applied: 1`, `skipped: 0`, `total: 1`, `not_in_folder: []`. |
+| 2026-12-18 | `aws amplifygen3 local migration apply` (첫 migration) | `applied: 1`, `skipped: 0`, `total: 1`, `not_in_folder: []`. |
+| 2026-12-18 | `aws amplifygen3 local migration create --description "add command idempotency payload guard clue events and solo room seed"` | 생성 파일: `migrations/20261218184834_add_command_idempotency_payload_guard_clue_events_and_solo_room_seed.sql`. 기존 migration 파일은 수정하지 않음. |
+| 2026-12-18 | `aws amplifygen3 local migration apply` (새 migration 추가 후) | `applied: 1`, `skipped: 1`, `total: 2`, `not_in_folder: []`. |
 | 2026-12-18 | `aws amplifygen3 local db lint --level warning --schema public,private --output json` | `[]` (finding 없음). |
 | 2026-12-18 | `aws amplifygen3 local db lint --level performance --schema public,private --output json` | `[]` (finding 없음). |
+
+새 migration에 반영한 내용:
+
+- `events.idempotency_key` 추가, `(room_id, idempotency_key)` unique 제약, 빈 키 금지 check.
+- `submit_command(p_room_id, p_type, p_idempotency_key, p_payload)`: `rooms.status = 'running'` 검사, 같은 방·같은 key 재전송 시 기존 event 반환, command별 payload key whitelist (`scale`: `replicas`만, `rollback`/`restart`: 빈 payload만).
+- `share_clue`: 최초 공유 성공 시 방 잠금/seq 규칙으로 `type='clue_shared'`, `payload={"clue_id": <id>}` event 추가. 단서 제목/본문은 payload에 넣지 않음.
+- `create_solo_room(p_user_id)`: authenticated 사용자 본인만 호출 가능, 방(`status='running'`, `time_scale=8`), 사람 1명(`infra`) + 봇 2명(`user_id NULL`, `app`/`support`), 단서 6개와 `revealed_at = started_at + (reveal_offset_seconds / 8)` 계산. 봇 저장을 위해 `players.user_id` nullable로 변경.
 
 ### Data API RLS / RPC 테스트
 
 | 날짜 | 명령 | 실제 확인 결과 |
 |---|---|---|
 | 2026-12-18 | `node --check scripts/rls-spike-test.mjs` | syntax 오류 없음. |
-| 2026-12-18 | `node scripts/rls-spike-test.mjs` | case manifest: 11 positive + 14 negative. Data API 실행 결과 **25/25 passed**. 역할별 clue SELECT, reveal 시간 조건, `share_clue`, `submit_command`, 동시 명령 seq 직렬화, players/clues/events 쓰기 공격 차단을 실제 로컬 Data API로 확인. |
+| 2026-12-18 | `node scripts/rls-spike-test.mjs` (초기 RLS spike) | case manifest: 11 positive + 14 negative. Data API 실행 결과 **25/25 passed**. |
+| 2026-12-18 | `node scripts/rls-spike-test.mjs` (idempotency/payload/clue_shared/solo 확장 후) | case manifest: 14 positive + 17 negative. Data API 실행 결과 **31/31 passed**. 상태 검사, idempotency 재전송, command별 payload whitelist, `clue_shared` event, `create_solo_room` 권한/시드/공개 시간 계산을 실제 로컬 Data API로 확인. |
 | 2026-12-18 | `aws amplifygen3 local db query "select (select count(*) from public.rooms) as rooms, (select count(*) from public.players) as players, (select count(*) from public.clues) as clues, (select count(*) from public.events) as events, (select count(*) from auth.\"user\") as auth_users" --output json` | 테스트 정리 후 `rooms=0, players=0, clues=0, events=0, auth_users=0`. |
 | 2026-12-18 | `aws amplifygen3 local db query "select relname, relrowsecurity from pg_class where relnamespace = 'public'::regnamespace and relname in ('rooms','players','clues','events') order by relname" --output json` | `rooms`, `players`, `clues`, `events` 모두 `relrowsecurity: true`. |
 | 2026-12-18 | `npm run lint` | eslint finding 없음, exit 0. |
@@ -45,7 +55,7 @@
 
 ### 검증한 테스트 케이스 목록
 
-**Positive (11)**
+**Positive (14)**
 
 1. rooms: 방 멤버는 자기 방을 SELECT할 수 있다.
 2. players: 같은 방 멤버는 서로의 players 행을 SELECT할 수 있다.
@@ -53,13 +63,16 @@
 4. clues: 멤버는 자신의 역할이면서 `revealed_at <= now()`인 단서만 SELECT할 수 있다.
 5. clues: `share_clue`는 공개 시간이 지난 자기 역할 단서를 공유할 수 있다.
 6. clues: `share_clue`는 이미 공유된 단서에 대해 idempotent하다 (`shared_at`/`shared_by` 유지).
-7. clues: 공유된 단서는 다른 역할의 같은 방 멤버에게도 SELECT된다.
-8. events: 멤버는 `submit_command`로 이벤트를 추가할 수 있고 `actor_role`은 요청 payload가 아니라 players.role에서 파생된다.
-9. events: 서로 다른 actor_role의 명령은 `seq`가 순차 증가한다.
-10. events: 동시 명령 6개가 방 행 잠금으로 직렬화되어 seq가 중복 없이 연속되고 `state_version`이 정확히 증가한다.
-11. events: 방 멤버는 해당 방의 event 로그를 SELECT할 수 있다.
+7. clues: 최초 `share_clue` 성공 시 `clue_shared` event가 `payload={"clue_id":...}`로 추가되고 제목/본문은 포함되지 않는다.
+8. clues: 공유된 단서는 다른 역할의 같은 방 멤버에게도 SELECT된다.
+9. events: 멤버는 `submit_command`로 이벤트를 추가할 수 있고 `actor_role`은 요청 payload가 아니라 players.role에서 파생된다.
+10. events: 서로 다른 actor_role의 명령은 `seq`가 순차 증가하고 `scale`의 `replicas` payload가 허용된다.
+11. events: 같은 `p_idempotency_key` 재전송은 새 event 없이 기존 event를 반환한다.
+12. events: 동시 명령 6개가 방 행 잠금으로 직렬화되어 seq가 중복 없이 연속되고 `state_version`이 정확히 증가한다.
+13. events: 방 멤버는 해당 방의 event 로그를 SELECT할 수 있다.
+14. solo room: `create_solo_room`은 `time_scale=8`, 사람 1명 + 봇 2명, 단서 6개와 `revealed_at`을 시드한다.
 
-**Negative (14)**
+**Negative (17)**
 
 1. rooms: 다른 방의 outsider는 해당 방을 SELECT할 수 없다 (`[]`).
 2. players: outsider는 다른 방 players를 SELECT할 수 없다 (`[]`).
@@ -69,12 +82,15 @@
 6. clues: `share_clue`는 다른 역할의 미공유 단서를 거부한다.
 7. clues: `share_clue`는 아직 공개되지 않은 자기 역할 단서를 거부한다.
 8. clues: 직접 UPDATE로 `shared_at`/`shared_by`를 위조할 수 없다.
-9. events: 허용되지 않은 command type은 거부된다.
-10. events: 비멤버 및 anon은 `submit_command`를 호출할 수 없다.
-11. events: JSON object가 아닌 payload는 거부된다.
-12. events: outsider는 다른 방 events를 SELECT할 수 없다 (`[]`).
-13. events: 클라이언트의 직접 events INSERT/UPDATE/DELETE는 거부된다.
-14. defense in depth: admin/service_role 경로에서도 trigger가 players.role 변경, clues 공유 필드 위조, events UPDATE를 차단한다.
+9. events: `rooms.status`가 `running`이 아니면 `submit_command`를 거부한다.
+10. events: 허용되지 않은 command type은 거부된다.
+11. events: 비멤버 및 anon은 `submit_command`를 호출할 수 없다.
+12. events: JSON object가 아닌 payload는 거부된다.
+13. events: command별 payload 허용 키를 위반하거나 `actor_role`을 payload로 위조하려는 요청은 거부된다.
+14. events: outsider는 다른 방 events를 SELECT할 수 없다 (`[]`).
+15. events: 클라이언트의 직접 events INSERT/UPDATE/DELETE는 거부된다.
+16. defense in depth: admin/service_role 경로에서도 trigger가 players.role 변경, clues 공유 필드 위조, events UPDATE를 차단한다.
+17. solo room: `create_solo_room`은 다른 사용자 id 또는 signed-out 호출을 거부한다.
 
 ## 3. 실행하지 않았거나 검증하지 않은 것
 
