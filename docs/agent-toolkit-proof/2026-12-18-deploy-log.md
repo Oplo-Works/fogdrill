@@ -113,3 +113,27 @@ App 'fogdrill' not found.
 
 - App status: not found / no app in `us-east-2`.
 - BCU usage: unavailable because no Amplify Gen 3 app exists in this account and region (so there is no app `Backend.DatabaseUsage` to read).
+
+## Service Quotas increase requests (us-east-2)
+
+All requests used:
+
+```bash
+aws service-quotas request-service-quota-increase --region us-east-2 --service-code amplifygen3 --quota-code <quota-code> --desired-value <value>
+```
+
+| Quota | QuotaCode | Requested | Result | Request ID | Status |
+|---|---|---:|---|---|---|
+| Max apps per account | `L-437F4782` | 5 | Rejected before creating a request: `IllegalArgumentException: You must provide a quota value greater than the default quota value of 25.0` | none | no request created |
+| Max backends per account | `L-738850BC` | 5 | Request created, then auto-denied | `c2fbf9b9a0da4b5999aad6fbaed0ff2cCj3zlS5j` | `NOT_APPROVED` |
+| Max branches per account | `L-20CC3CA3` | 10 | Request created, then auto-denied | `4b01dae5b2f04e83a3eb54ff1248da4eYSxFeRtn` | `NOT_APPROVED` |
+| Max concurrent deployments per account | `L-57ECCF23` | 2 | Rejected before creating a request: `IllegalArgumentException: You must provide a quota value greater than the default quota value of 5.0` | none | no request created |
+
+- Initial statuses for the two created requests were `PENDING`; re-querying with `aws service-quotas get-requested-service-quota-change` showed both `NOT_APPROVED` (`LastUpdated`: `2026-12-18T12:36:31.650000-05:00` and `2026-12-18T12:36:32.201000-05:00`).
+- Current quota values re-queried in `us-east-2` after the requests:
+  - `L-437F4782` Max apps per account: `0.0`
+  - `L-738850BC` Max backends per account: `0.0`
+  - `L-20CC3CA3` Max branches per account: `0.0`
+  - `L-57ECCF23` Max concurrent deployments per account: `0.0`
+- AWS default quota values returned by `get-aws-default-service-quota`: apps `25.0`, backends `2.0`, branches `10.0`, concurrent deployments `5.0`.
+- No quota values changed; all four remain at `0.0`.
