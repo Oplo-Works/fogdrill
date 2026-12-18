@@ -3,7 +3,8 @@
 import { type FormEvent, useCallback, useEffect, useState } from "react";
 import { createClient } from "@aws-amplifygen3/backend-client-js";
 
-type Phase = "landing" | "drill" | "result";
+type Phase = "landing" | "waiting" | "drill" | "result";
+type DrillMode = "solo" | "team";
 type Role = "infra" | "app" | "support";
 type CommandType = "rollback" | "restart" | "scale";
 
@@ -73,8 +74,10 @@ type LastCommand = {
   key: string;
 };
 
-const DRILL_SECONDS = 60;
+const SOLO_DRILL_SECONDS = 60;
+const TEAM_DRILL_SECONDS = 480;
 const POLL_INTERVAL_MS = 1500;
+const ROLES: Role[] = ["infra", "app", "support"];
 const BOT_SCHEDULE = [
   { role: "app" as const, seconds: 15, name: "Bot App" },
   { role: "support" as const, seconds: 30, name: "Bot Support" },
@@ -171,6 +174,13 @@ function formatDelay(clue: Clue): string {
   return `${Math.max(0, seconds).toFixed(1)}s`;
 }
 
+function formatRemaining(seconds: number, mode: DrillMode): string {
+  if (mode !== "team") return `${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  const rest = seconds % 60;
+  return `${minutes}:${String(rest).padStart(2, "0")}`;
+}
+
 function eventLabel(event: EventLog): string {
   if (event.type === "clue_shared") return "단서 공유";
   return `${event.type} 명령`;
@@ -178,6 +188,7 @@ function eventLabel(event: EventLog): string {
 
 export default function SoloDrill() {
   const [phase, setPhase] = useState<Phase>("landing");
+  const [drillMode, setDrillMode] = useState<DrillMode>("solo");
   const [user, setUser] = useState<SessionUser | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
   const [authMode, setAuthMode] = useState<"signin" | "signup">("signup");
@@ -186,11 +197,15 @@ export default function SoloDrill() {
   const [name, setName] = useState("");
   const [authBusy, setAuthBusy] = useState(false);
   const [busyStart, setBusyStart] = useState(false);
+  const [teamBusy, setTeamBusy] = useState<"create" | "join" | null>(null);
+  const [teamCreateRole, setTeamCreateRole] = useState<Role>("infra");
+  const [teamJoinCode, setTeamJoinCode] = useState("");
+  const [teamJoinRole, setTeamJoinRole] = useState<Role>("app");
   const [room, setRoom] = useState<Room | null>(null);
   const [players, setPlayers] = useState<Player[]>([]);
   const [clues, setClues] = useState<Clue[]>([]);
   const [events, setEvents] = useState<EventLog[]>([]);
-  const [remaining, setRemaining] = useState(DRILL_SECONDS);
+  const [remaining, setRemaining] = useState(SOLO_DRILL_SECONDS);
   const [sharingId, setSharingId] = useState<number | null>(null);
   const [commandBusy, setCommandBusy] = useState<CommandType | null>(null);
   const [replicas, setReplicas] = useState(3);
@@ -202,6 +217,12 @@ export default function SoloDrill() {
 
   const activeRoomId = room ? Number(room.id) : null;
   const startedAt = room?.started_at ?? null;
+  const drillSeconds =
+    drillMode === "team" ? TEAM_DRILL_SECONDS : SOLO_DRILL_SECONDS;
+  const myRole =
+    players.find((player) => player.user_id === user?.id)?.role ??
+    (drillMode === "solo" ? "infra" : null);
+  const durationLabel = drillMode === "team" ? "8분" : "60초";
 
   useEffect(() => {
     let cancelled = false;
@@ -269,7 +290,8 @@ export default function SoloDrill() {
     if (eventsResult.error) throw new Error(errorMessage(eventsResult.error));
 
     const nextRoom = firstRow<RoomRow>(roomResult.data);
-    if (nextRoom) setRoom(normalizeRoom(nextRoom));
+    const normalizedRoom = nextRoom ? normalizeRoom(nextRoom) : null;
+    if (normalizedRoom) setRoom(normalizedRoom);
     setPlayers(asRows<Player>(playersResult.data));
     setClues(asRows<ClueRow>(cluesResult.data).map(normalizeClue));
     setEvents(
@@ -279,16 +301,34 @@ export default function SoloDrill() {
       })),
     );
     setError(null);
+    return normalizedRoom;
   }, []);
 
   useEffect(() => {
-    if (phase !== "drill" || activeRoomId === null) return;
+    if (
+      (phase !== "drill" && phase !== "waiting") ||
+      activeRoomId === null
+    ) {
+      return;
+    }
 
+    const roomId = activeRoomId;
     let cancelled = false;
 
     async function poll() {
       try {
-        await loadRoomData(activeRoomId as number, true);
+        const latestRoom = await loadRoomData(
+          roomId,
+          phase === "drill" && drillMode === "solo",
+        );
+        if (
+          !cancelled &&
+          phase === "waiting" &&
+          latestRoom?.status === "running"
+        ) {
+          setRemaining(drillSeconds);
+          setPhase("drill");
+        }
       } catch (pollError) {
         if (!cancelled) setError(errorMessage(pollError));
       }
@@ -303,12 +343,12 @@ export default function SoloDrill() {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [phase, activeRoomId, loadRoomData]);
+  }, [phase, activeRoomId, drillMode, drillSeconds, loadRoomData]);
 
   useEffect(() => {
     if (phase !== "drill" || !startedAt) return;
 
-    const endAt = new Date(startedAt).getTime() + DRILL_SECONDS * 1000;
+    const endAt = new Date(startedAt).getTime() + drillSeconds * 1000;
     if (Number.isNaN(endAt)) return;
 
     const tick = () => {
@@ -320,17 +360,18 @@ export default function SoloDrill() {
     tick();
     const timer = window.setInterval(tick, 250);
     return () => window.clearInterval(timer);
-  }, [phase, startedAt]);
+  }, [phase, startedAt, drillSeconds]);
 
   useEffect(() => {
     if (phase !== "result" || activeRoomId === null) return;
 
+    const roomId = activeRoomId;
     let cancelled = false;
 
     async function refreshResult() {
       if (cancelled) return;
       try {
-        await loadRoomData(activeRoomId as number, true);
+        await loadRoomData(roomId, drillMode === "solo");
       } catch (resultError) {
         if (!cancelled) setError(errorMessage(resultError));
       }
@@ -345,7 +386,7 @@ export default function SoloDrill() {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [phase, activeRoomId, loadRoomData]);
+  }, [phase, activeRoomId, drillMode, loadRoomData]);
 
   async function handleAuth(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -394,6 +435,24 @@ export default function SoloDrill() {
     }
   }
 
+  async function resolveCurrentUser(): Promise<SessionUser> {
+    const backend = getBackend();
+    let currentUser = user;
+
+    if (!currentUser) {
+      const sessionResult = await backend.auth.getSession();
+      if (sessionResult.error) {
+        throw new Error(errorMessage(sessionResult.error));
+      }
+      currentUser =
+        (sessionResult.data?.session?.user as SessionUser | undefined) ?? null;
+      setUser(currentUser);
+    }
+
+    if (!currentUser) throw new Error("로그인 후 드릴을 시작할 수 있습니다.");
+    return currentUser;
+  }
+
   async function startSolo() {
     setBusyStart(true);
     setError(null);
@@ -401,19 +460,7 @@ export default function SoloDrill() {
 
     try {
       const backend = getBackend();
-      let currentUser = user;
-
-      if (!currentUser) {
-        const sessionResult = await backend.auth.getSession();
-        if (sessionResult.error) {
-          throw new Error(errorMessage(sessionResult.error));
-        }
-        currentUser =
-          (sessionResult.data?.session?.user as SessionUser | undefined) ?? null;
-        setUser(currentUser);
-      }
-
-      if (!currentUser) throw new Error("로그인 후 드릴을 시작할 수 있습니다.");
+      const currentUser = await resolveCurrentUser();
 
       const result = await backend.rpc("create_solo_room", {
         p_user_id: currentUser.id,
@@ -424,19 +471,91 @@ export default function SoloDrill() {
       if (!createdRoom) throw new Error("솔로 방을 만들지 못했습니다.");
 
       const nextRoom = normalizeRoom(createdRoom);
+      setDrillMode("solo");
       setRoom(nextRoom);
       setPlayers([]);
       setClues([]);
       setEvents([]);
       setProof(null);
       setLastCommand(null);
-      setRemaining(DRILL_SECONDS);
+      setRemaining(SOLO_DRILL_SECONDS);
       setPhase("drill");
       await loadRoomData(nextRoom.id, false);
     } catch (startError) {
       setError(errorMessage(startError));
     } finally {
       setBusyStart(false);
+    }
+  }
+
+  async function createTeamRoom() {
+    setTeamBusy("create");
+    setError(null);
+    setNotice(null);
+
+    try {
+      const backend = getBackend();
+      const currentUser = await resolveCurrentUser();
+      const result = await backend.rpc("create_room", {
+        p_user_id: currentUser.id,
+        p_role: teamCreateRole,
+      });
+      if (result.error) throw new Error(errorMessage(result.error));
+
+      const createdRoom = firstRow<RoomRow>(result.data);
+      if (!createdRoom) throw new Error("3인 방을 만들지 못했습니다.");
+
+      const nextRoom = normalizeRoom(createdRoom);
+      setDrillMode("team");
+      setRoom(nextRoom);
+      setPlayers([]);
+      setClues([]);
+      setEvents([]);
+      setProof(null);
+      setLastCommand(null);
+      setRemaining(TEAM_DRILL_SECONDS);
+      setPhase(nextRoom.status === "running" ? "drill" : "waiting");
+      await loadRoomData(nextRoom.id, false);
+    } catch (teamError) {
+      setError(errorMessage(teamError));
+    } finally {
+      setTeamBusy(null);
+    }
+  }
+
+  async function joinTeamRoom() {
+    setTeamBusy("join");
+    setError(null);
+    setNotice(null);
+
+    try {
+      const backend = getBackend();
+      const currentUser = await resolveCurrentUser();
+      const result = await backend.rpc("join_room", {
+        p_code: teamJoinCode.trim().toUpperCase(),
+        p_user_id: currentUser.id,
+        p_role: teamJoinRole,
+      });
+      if (result.error) throw new Error(errorMessage(result.error));
+
+      const joinedRoom = firstRow<RoomRow>(result.data);
+      if (!joinedRoom) throw new Error("3인 방에 참가하지 못했습니다.");
+
+      const nextRoom = normalizeRoom(joinedRoom);
+      setDrillMode("team");
+      setRoom(nextRoom);
+      setPlayers([]);
+      setClues([]);
+      setEvents([]);
+      setProof(null);
+      setLastCommand(null);
+      setRemaining(TEAM_DRILL_SECONDS);
+      setPhase(nextRoom.status === "running" ? "drill" : "waiting");
+      await loadRoomData(nextRoom.id, false);
+    } catch (joinError) {
+      setError(errorMessage(joinError));
+    } finally {
+      setTeamBusy(null);
     }
   }
 
@@ -453,11 +572,12 @@ export default function SoloDrill() {
 
   function resetToLanding() {
     setPhase("landing");
+    setDrillMode("solo");
     setRoom(null);
     setPlayers([]);
     setClues([]);
     setEvents([]);
-    setRemaining(DRILL_SECONDS);
+    setRemaining(SOLO_DRILL_SECONDS);
     setProof(null);
     setLastCommand(null);
     setError(null);
@@ -473,7 +593,7 @@ export default function SoloDrill() {
       const backend = getBackend();
       const result = await backend.rpc("share_clue", { p_clue_id: clueId });
       if (result.error) throw new Error(errorMessage(result.error));
-      await loadRoomData(activeRoomId, true);
+      await loadRoomData(activeRoomId, drillMode === "solo");
     } catch (shareError) {
       setError(errorMessage(shareError));
     } finally {
@@ -507,7 +627,7 @@ export default function SoloDrill() {
       });
       if (result.error) throw new Error(errorMessage(result.error));
       setLastCommand({ type, key: idempotencyKey });
-      await loadRoomData(activeRoomId, true);
+      await loadRoomData(activeRoomId, drillMode === "solo");
     } catch (commandError) {
       setError(errorMessage(commandError));
     } finally {
@@ -526,7 +646,7 @@ export default function SoloDrill() {
         .from("clues")
         .select("id,role,title")
         .eq("room_id", activeRoomId)
-        .neq("role", "infra")
+        .neq("role", myRole ?? "infra")
         .is("shared_at", null);
       if (result.error) throw new Error(errorMessage(result.error));
 
@@ -546,16 +666,19 @@ export default function SoloDrill() {
   }
 
   const ownClues = clues
-    .filter((clue) => clue.role === "infra")
+    .filter((clue) => clue.role === myRole)
     .sort((a, b) => a.id - b.id);
   const botClues = clues
-    .filter((clue) => clue.role !== "infra" && clue.shared_at)
+    .filter((clue) => clue.role !== myRole && clue.shared_at)
     .sort(
       (a, b) =>
         ROLE_ORDER[a.role] - ROLE_ORDER[b.role] || a.id - b.id,
     );
   const resultClues = [...clues].sort(
     (a, b) => ROLE_ORDER[a.role] - ROLE_ORDER[b.role] || a.id - b.id,
+  );
+  const waitingPlayers = [...players].sort(
+    (a, b) => ROLE_ORDER[a.role] - ROLE_ORDER[b.role],
   );
 
   return (
@@ -567,7 +690,7 @@ export default function SoloDrill() {
               FogDrill
             </p>
             <h1 className="text-2xl font-bold tracking-tight sm:text-3xl">
-              Solo incident drill
+              Incident drill
             </h1>
           </div>
           {user ? (
@@ -646,7 +769,8 @@ export default function SoloDrill() {
                       {user.email ?? user.id}
                     </p>
                     <p className="text-sm text-slate-600">
-                      역할: <span className="font-semibold text-slate-900">infra</span>
+                      솔로 역할:{" "}
+                      <span className="font-semibold text-slate-900">infra</span>
                     </p>
                     <button
                       type="button"
@@ -744,6 +868,163 @@ export default function SoloDrill() {
                 )}
               </div>
             </div>
+
+            <div className="mt-8 border-t border-slate-200 pt-6">
+              <div className="mb-4">
+                <h2 className="text-2xl font-bold tracking-tight">3인 드릴</h2>
+                <p className="mt-1 text-sm text-slate-600">
+                  역할을 골라 방을 만들거나, 6자리 코드로 친구의 방에
+                  참가하세요. 3명이 모이면 8분 드릴이 자동으로 시작됩니다.
+                </p>
+              </div>
+              <div className="grid gap-4 md:grid-cols-2">
+                <div className="rounded-2xl bg-slate-100 p-4 sm:p-5">
+                  <h3 className="text-base font-semibold">3인 드릴 만들기</h3>
+                  <label className="mt-3 block text-sm font-medium text-slate-700">
+                    내 역할
+                    <select
+                      value={teamCreateRole}
+                      onChange={(event) =>
+                        setTeamCreateRole(event.target.value as Role)
+                      }
+                      className={`${inputClass} mt-1`}
+                    >
+                      {ROLES.map((role) => (
+                        <option key={role} value={role}>
+                          {role}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => void createTeamRoom()}
+                    disabled={!user || authLoading || teamBusy !== null}
+                    className={`${primaryButtonClass} mt-4 w-full`}
+                  >
+                    {teamBusy === "create"
+                      ? "방 만드는 중..."
+                      : "3인 드릴 만들기"}
+                  </button>
+                </div>
+
+                <div className="rounded-2xl bg-slate-100 p-4 sm:p-5">
+                  <h3 className="text-base font-semibold">방 코드로 참가</h3>
+                  <label className="mt-3 block text-sm font-medium text-slate-700">
+                    방 코드
+                    <input
+                      type="text"
+                      value={teamJoinCode}
+                      onChange={(event) =>
+                        setTeamJoinCode(
+                          event.target.value.toUpperCase().replace(/\s/g, ""),
+                        )
+                      }
+                      maxLength={6}
+                      autoCapitalize="characters"
+                      placeholder="ABC123"
+                      className={`${inputClass} mt-1 font-mono uppercase tracking-[0.18em]`}
+                    />
+                  </label>
+                  <label className="mt-3 block text-sm font-medium text-slate-700">
+                    내 역할
+                    <select
+                      value={teamJoinRole}
+                      onChange={(event) =>
+                        setTeamJoinRole(event.target.value as Role)
+                      }
+                      className={`${inputClass} mt-1`}
+                    >
+                      {ROLES.map((role) => (
+                        <option key={role} value={role}>
+                          {role}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => void joinTeamRoom()}
+                    disabled={!user || authLoading || teamBusy !== null}
+                    className={`${secondaryButtonClass} mt-4 w-full`}
+                  >
+                    {teamBusy === "join" ? "참가 중..." : "방 코드로 참가"}
+                  </button>
+                </div>
+              </div>
+              {!user && !authLoading ? (
+                <p className="mt-3 text-sm text-slate-500">
+                  3인 드릴도 로그인 또는 회원가입 후 시작할 수 있습니다.
+                </p>
+              ) : null}
+            </div>
+          </section>
+        ) : null}
+
+        {phase === "waiting" && room ? (
+          <section className={cardClass}>
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <p className="text-xs font-semibold uppercase tracking-[0.2em] text-slate-500">
+                  Team lobby
+                </p>
+                <h2 className="mt-1 text-2xl font-bold sm:text-3xl">
+                  3인 드릴 대기 중
+                </h2>
+                <p className="mt-2 text-sm text-slate-600">
+                  친구에게 아래 6자리 방 코드를 알려주세요. 3명이 모이면 자동으로
+                  드릴이 시작됩니다.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={resetToLanding}
+                className={secondaryButtonClass}
+              >
+                나가기
+              </button>
+            </div>
+
+            <div className="mt-5 flex flex-wrap items-center gap-3">
+              <div className="rounded-2xl bg-slate-900 px-5 py-3 font-mono text-2xl font-bold tracking-[0.2em] text-white sm:text-3xl">
+                {room.code}
+              </div>
+              <div className="rounded-full bg-slate-100 px-3 py-1 text-xs font-semibold text-slate-700">
+                {waitingPlayers.length}/3 참가
+              </div>
+              <div className="rounded-full bg-emerald-100 px-3 py-1 text-xs font-semibold text-emerald-800">
+                내 역할 · {myRole ?? "..."}
+              </div>
+            </div>
+
+            <div className="mt-5 grid gap-3 sm:grid-cols-3">
+              {waitingPlayers.length === 0 ? (
+                <p className="text-sm text-slate-500 sm:col-span-3">
+                  참가자 불러오는 중...
+                </p>
+              ) : (
+                waitingPlayers.map((player) => (
+                  <div
+                    key={`${player.role}-${player.user_id ?? "bot"}`}
+                    className="rounded-2xl border border-slate-200 p-4"
+                  >
+                    <span
+                      className={`rounded-full px-2.5 py-1 text-xs font-semibold ${roleBadgeClass(
+                        player.role,
+                      )}`}
+                    >
+                      {player.role}
+                    </span>
+                    <p className="mt-3 font-semibold">
+                      {player.display_name || player.role}
+                    </p>
+                    <p className="mt-1 text-xs text-slate-500">
+                      {player.user_id === user?.id ? "You" : "참가자"}
+                    </p>
+                  </div>
+                ))
+              )}
+            </div>
           </section>
         ) : null}
 
@@ -756,11 +1037,11 @@ export default function SoloDrill() {
                   aria-live="polite"
                   className="mt-1 text-6xl font-bold tabular-nums tracking-tight sm:text-7xl"
                 >
-                  {remaining}s
+                  {formatRemaining(remaining, drillMode)}
                 </div>
                 <div className="mt-4 flex flex-wrap gap-2 text-xs font-semibold">
                   <span className="rounded-full bg-emerald-400/20 px-3 py-1 text-emerald-200">
-                    내 역할 · infra
+                    내 역할 · {myRole ?? "..."}
                   </span>
                   <span className="rounded-full bg-white/10 px-3 py-1 text-slate-200">
                     {room.code}
@@ -835,7 +1116,7 @@ export default function SoloDrill() {
                   <div>
                     <h3 className="text-base font-semibold">내 단서</h3>
                     <p className="mt-1 text-sm text-slate-600">
-                      infra 역할로 공개된 단서만 표시됩니다.
+                      {myRole ?? "내"} 역할로 공개된 단서만 표시됩니다.
                     </p>
                   </div>
                   <span className="rounded-full bg-emerald-100 px-3 py-1 text-xs font-semibold text-emerald-800">
@@ -902,19 +1183,31 @@ export default function SoloDrill() {
 
               <div className="space-y-4">
                 <section className={cardClass}>
-                  <h3 className="text-base font-semibold">공유된 봇 단서</h3>
+                  <h3 className="text-base font-semibold">
+                    {drillMode === "solo"
+                      ? "공유된 봇 단서"
+                      : "공유된 팀원 단서"}
+                  </h3>
                   <p className="mt-1 text-sm text-slate-600">
-                    서버 RPC가 실제로 공유한 단서만 보입니다.
+                    {drillMode === "solo"
+                      ? "서버 RPC가 실제로 공유한 단서만 보입니다."
+                      : "팀원이 실제로 공유한 단서만 보입니다."}
                   </p>
                   <div className="mt-4 space-y-3">
                     {botClues.length === 0 ? (
                       <div className="rounded-2xl border border-dashed border-slate-300 p-4 text-sm text-slate-500">
-                        <p>아직 공유된 봇 단서가 없습니다.</p>
-                        <p className="mt-2 text-xs">
-                          {BOT_SCHEDULE.map(
-                            (bot) => `${bot.name} ${bot.seconds}s`,
-                          ).join(" · ")}
+                        <p>
+                          {drillMode === "solo"
+                            ? "아직 공유된 봇 단서가 없습니다."
+                            : "아직 공유된 팀원 단서가 없습니다."}
                         </p>
+                        {drillMode === "solo" ? (
+                          <p className="mt-2 text-xs">
+                            {BOT_SCHEDULE.map(
+                              (bot) => `${bot.name} ${bot.seconds}s`,
+                            ).join(" · ")}
+                          </p>
+                        ) : null}
                       </div>
                     ) : (
                       botClues.map((clue) => (
@@ -970,7 +1263,7 @@ export default function SoloDrill() {
                               {actorLabel(
                                 event.actor_role,
                                 players,
-                                event.actor_role === "infra" ? user?.id : null,
+                                event.actor_role === myRole ? user?.id : null,
                                 user?.id,
                               )}
                             </p>
@@ -997,7 +1290,7 @@ export default function SoloDrill() {
                     Drill complete
                   </p>
                   <h2 className="mt-1 text-2xl font-bold sm:text-3xl">
-                    60초 드릴 결과
+                    {durationLabel} 드릴 결과
                   </h2>
                   <p className="mt-2 text-sm text-slate-600">
                     {room.code} · state version {room.state_version}
@@ -1097,7 +1390,7 @@ export default function SoloDrill() {
                       {proof.count} rows · {proof.checkedAt}
                     </p>
                     <p className="mt-1 text-xs opacity-80">
-                      query: role != infra AND shared_at IS NULL
+                      query: role != {myRole ?? "infra"} AND shared_at IS NULL
                     </p>
                     {proof.count > 0 ? (
                       <ul className="mt-2 space-y-1 text-xs">
@@ -1131,12 +1424,13 @@ export default function SoloDrill() {
                   </div>
                   <div className="rounded-xl bg-slate-50 p-3">
                     <dt className="text-xs text-slate-500">내 역할</dt>
-                    <dd className="mt-1 font-semibold">infra</dd>
+                    <dd className="mt-1 font-semibold">{myRole ?? "-"}</dd>
                   </div>
                 </dl>
                 <p className="mt-4 text-xs leading-5 text-slate-500">
-                  봇 공유는 서버 RPC가 실제 DB에 기록한 결과이며, 클라이언트
-                  타이머로 표시만 하지 않습니다.
+                  {drillMode === "solo"
+                    ? "봇 공유는 서버 RPC가 실제 DB에 기록한 결과이며, 클라이언트 타이머로 표시만 하지 않습니다."
+                    : "3인 드릴은 3명이 모이면 서버 RPC가 방을 시작하고 단서 공개 시간을 계산합니다."}
                 </p>
               </section>
             </div>

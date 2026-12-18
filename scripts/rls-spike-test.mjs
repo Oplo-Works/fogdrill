@@ -596,6 +596,131 @@ testCase('negative', 'solo room: run_solo_bot_shares rejects non-solo rooms', as
   )
 })
 
+testCase('positive', 'team room: create_room creates a waiting room with code, role, and hidden clues', async () => {
+  const roomData = await ok(
+    userClients.a.client.rpc('create_room', { p_user_id: userClients.a.id, p_role: 'infra' }),
+    'A create_room infra',
+  )
+  const teamRoom = row(roomData)
+  if (!teamRoom?.id) throw new Error(`team room -> ${JSON.stringify(teamRoom)}`)
+  roomIds.push(teamRoom.id)
+  clue.teamRoomId = Number(teamRoom.id)
+  clue.teamCode = teamRoom.code
+  if (!/^[A-Z0-9]{6}$/.test(teamRoom.code)) throw new Error(`team code -> ${teamRoom.code}`)
+  if (teamRoom.scenario_id !== 'team' || teamRoom.status !== 'waiting' || Number(teamRoom.time_scale) !== 1 || teamRoom.started_at !== null) {
+    throw new Error(`team room fields -> ${JSON.stringify(teamRoom)}`)
+  }
+
+  const players = rows(await ok(
+    admin.from('players').select('user_id,role,display_name').eq('room_id', teamRoom.id),
+    'admin team players select',
+  ))
+  if (players.length !== 1) throw new Error(`team player count -> ${players.length}`)
+  if (players[0].user_id !== userClients.a.id || players[0].role !== 'infra') {
+    throw new Error(`team creator player -> ${JSON.stringify(players[0])}`)
+  }
+
+  const teamClues = rows(await ok(
+    admin.from('clues').select('role,title,reveal_offset_seconds,revealed_at').eq('room_id', teamRoom.id),
+    'admin team clues select',
+  ))
+  if (teamClues.length !== 6) throw new Error(`team clue count -> ${teamClues.length}`)
+  if (teamClues.some((c) => c.revealed_at !== null)) throw new Error('waiting room clues have revealed_at')
+  expectSet(teamClues.map((c) => Number(c.reveal_offset_seconds)), [0, 0, 0, 480, 800, 1600], 'team clue offsets')
+  expectSet(await visibleClueTitles(userClients.a, clue.teamRoomId), [], 'A waiting clues')
+})
+
+testCase('negative', 'team room: join_room rejects duplicate roles and invalid codes', async () => {
+  await expectError(
+    userClients.b.client.rpc('join_room', {
+      p_code: clue.teamCode,
+      p_user_id: userClients.b.id,
+      p_role: 'infra',
+    }),
+    'B duplicate role join',
+  )
+  const playersAfterDuplicate = rows(await ok(
+    admin.from('players').select('user_id,role').eq('room_id', clue.teamRoomId),
+    'admin team players after duplicate',
+  ))
+  if (playersAfterDuplicate.length !== 1) throw new Error(`duplicate role inserted player -> ${playersAfterDuplicate.length}`)
+
+  await expectError(
+    userClients.d.client.rpc('join_room', {
+      p_code: 'ZZZZZZ',
+      p_user_id: userClients.d.id,
+      p_role: 'app',
+    }),
+    'D invalid code join',
+  )
+})
+
+testCase('negative', 'team room: waiting room clues return zero rows to members', async () => {
+  expectSet(await visibleClueTitles(userClients.a, clue.teamRoomId), [], 'A waiting clues')
+})
+
+testCase('positive', 'team room: third player starts room and computes reveal times', async () => {
+  const joinedB = row(await ok(
+    userClients.b.client.rpc('join_room', {
+      p_code: clue.teamCode,
+      p_user_id: userClients.b.id,
+      p_role: 'app',
+    }),
+    'B join_room app',
+  ))
+  if (joinedB?.status !== 'waiting' || joinedB?.started_at !== null) {
+    throw new Error(`team room after B join -> ${JSON.stringify(joinedB)}`)
+  }
+  expectSet(await visibleClueTitles(userClients.b, clue.teamRoomId), [], 'B waiting clues')
+
+  const joinedC = row(await ok(
+    userClients.c.client.rpc('join_room', {
+      p_code: clue.teamCode.toLowerCase(),
+      p_user_id: userClients.c.id,
+      p_role: 'support',
+    }),
+    'C join_room support',
+  ))
+  if (joinedC?.status !== 'running' || !joinedC?.started_at) {
+    throw new Error(`team room after C join -> ${JSON.stringify(joinedC)}`)
+  }
+
+  const players = rows(await ok(
+    admin.from('players').select('user_id,role').eq('room_id', clue.teamRoomId),
+    'admin team players after start',
+  ))
+  expectSet(players.map((p) => p.role), ['infra', 'app', 'support'], 'team roles')
+
+  const teamClues = rows(await ok(
+    admin.from('clues').select('role,reveal_offset_seconds,revealed_at').eq('room_id', clue.teamRoomId),
+    'admin team clues after start',
+  ))
+  if (teamClues.some((c) => c.revealed_at === null)) throw new Error('running room has unrevealed_at null clue')
+  const startedMs = new Date(joinedC.started_at).getTime()
+  for (const c of teamClues) {
+    const actual = new Date(c.revealed_at).getTime()
+    const expected = startedMs + Number(c.reveal_offset_seconds) * 1000
+    if (Math.abs(actual - expected) > 5) {
+      throw new Error(`team revealed_at mismatch -> ${JSON.stringify(c)}`)
+    }
+  }
+
+  expectSet(await visibleClueTitles(userClients.a, clue.teamRoomId), ['Solo Infra 1'], 'A started clues')
+  expectSet(await visibleClueTitles(userClients.b, clue.teamRoomId), ['Solo App 1'], 'B started clues')
+  expectSet(await visibleClueTitles(userClients.c, clue.teamRoomId), ['Solo Support 1'], 'C started clues')
+})
+
+testCase('negative', 'team room: join_room rejects a full/running room', async () => {
+  await expectError(
+    userClients.d.client.rpc('join_room', {
+      p_code: clue.teamCode,
+      p_user_id: userClients.d.id,
+      p_role: 'infra',
+    }),
+    'D join running team room',
+  )
+})
+
 console.log(`Backend: ${url} (${localMode ? 'local' : 'deployed'})`)
 console.log(`Case manifest: ${cases.filter((c) => c.kind === 'positive').length} positive, ${cases.filter((c) => c.kind === 'negative').length} negative`)
 for (const c of cases) console.log(`  [${c.kind}] ${c.name}`)
