@@ -36,6 +36,8 @@
 | 2026-12-18 | `nohup aws amplifygen3 local run > /tmp/fogdrill-local-run.log 2>&1 &` (scenario v3 migration 추가 후) | `Applied 1 pending migration`, `migrations_applied: 1`; backend/gateway/db/auth healthy, Next.js dev server ready at `http://localhost:3000`. |
 | 2026-12-18 | `aws amplifygen3 local migration create --description "merge clue select policies for debrief"` | 생성 파일: `migrations/20261218233927_merge_clue_select_policies_for_debrief.sql`. |
 | 2026-12-18 | `aws amplifygen3 local migration apply` (정책 병합 migration) | `applied: 1`, `skipped: 5`, `total: 6`, `not_in_folder: []`. |
+| 2026-12-18 | `aws amplifygen3 local migration create --description "fix review defects in v3 server logic"` | 생성 파일: `migrations/20261219015034_fix_review_defects_in_v3_server_logic.sql`. |
+| 2026-12-18 | `nohup aws amplifygen3 local run > /tmp/fogdrill-local-run.log 2>&1 &` (리뷰 수정 migration 추가 후) | `Applied 1 pending migration`, `migrations_applied: 1`; backend/gateway/db/auth healthy, Next.js dev server ready. |
 | 2026-12-18 | `aws amplifygen3 local db lint --level warning --schema public,private --output json` | `[]` (finding 없음). |
 | 2026-12-18 | `aws amplifygen3 local db lint --level performance --schema public,private --output json` | `[]` (finding 없음; 단서 SELECT 정책은 단일 정책으로 병합). |
 
@@ -53,6 +55,7 @@
 - `create_solo_room`: 사람 역할을 `support`, 봇을 `infra`/`app`으로 변경.
 - `run_solo_bot_script`: solo 방에서 3초 A1 공유, 4초 I1 공유, 8초 SCALE 예고(25초 실행), 12초 격리 증명, 14초 S2 공개, S1 공유 시 A2/A3/rollback 분기, S2만 공유 시 18초 Wait/23초 auto rollback, 미공유 시 25초 scale·26초 I3·30초 A2·35초 restart·43초 재발·60초 TIMEOUT을 서버에서 기록.
 - `solo_isolation_proof`는 SECURITY INVOKER로 실제 Support 세션 RLS에서 I2 조회 행 수를 반환하고, `record_solo_isolation_proof`가 그 결과를 events에 기록. `submit_drill_command`는 명령 결과(RESOLVED/SCALED_WORSE/RESTART_DIP)와 manual command 취소를 반영. 종료된 방은 단일 RLS 정책으로 멤버에게만 debrief 단서 표를 허용.
+- 리뷰 수정 migration: 레거시 `run_solo_bot_shares`/`submit_command` DROP, `share_clue` running 상태 검사, `finish_drill` solo 60초/team 480초 경과 검사 및 timeout event 기록, `record_solo_isolation_proof(p_room_id)` SECURITY INVOKER가 I2(0행)와 공개 S1 양성 대조(1행)를 서버에서 직접 세어 기록, manual_command에서도 봇 공유/반응/격리 증명 유지, S2 경로 `v_now+5s` rollback/scale 취소, auto rollback actor `app`, restart 재발 이벤트 키 고유화, `run_team_drill_timers` 추가.
 
 ### Data API RLS / RPC 테스트
 
@@ -64,6 +67,7 @@
 | 2026-12-18 | `node scripts/rls-spike-test.mjs` (solo bot share RPC 추가 후) | case manifest: 15 positive + 19 negative. Data API 실행 결과 **34/34 passed**. `run_solo_bot_shares`가 15초/30초 기준으로 봇 단서를 실제 공유하고 event를 한 번만 기록하며 outsider/anon/non-solo 방 호출을 거부하는 것을 확인. |
 | 2026-12-18 | `node scripts/rls-spike-test.mjs` (3인 room RPC 추가 후) | case manifest: 17 positive + 22 negative. Data API 실행 결과 **39/39 passed**. `create_room`/`join_room`의 코드·역할·대기 상태·3명 시작·단서 공개 시간·본인 역할 단서 가시성 및 중복 역할/잘못된 코드/대기 중 0행/가득 찬 방 거부를 확인. |
 | 2026-12-18 | `node scripts/rls-spike-test.mjs` (시나리오 v3 반영 후) | case manifest: 19 positive + 22 negative. Data API 실행 결과 **41/41 passed**. v3 8단서 시드, Support 격리 증명 0행, 종료 방 debrief RLS(멤버만 전체 단서/outsider 0행), `submit_drill_command` rollback 종료를 확인. |
+| 2026-12-18 | `node scripts/rls-spike-test.mjs` (리뷰 수정 반영 후) | case manifest: 22 positive + 25 negative. Data API 실행 결과 **47/47 passed**. finish_drill 시간 제한/timeout event, 레거시 RPC DROP, share_clue running 검사, 서버 측 I2=0/S1=1 격리 증명, S2 늦은 공유/rollback actor app, manual_command 분기/restart 키 고유화, team restart recurrence를 확인. |
 | 2026-12-18 | `aws amplifygen3 local db query "select (select count(*) from public.rooms) as rooms, (select count(*) from public.players) as players, (select count(*) from public.clues) as clues, (select count(*) from public.events) as events, (select count(*) from auth.\"user\") as auth_users" --output json` | 테스트 정리 후 `rooms=0, players=0, clues=0, events=0, auth_users=0`. |
 | 2026-12-18 | `aws amplifygen3 local db query "select relname, relrowsecurity from pg_class where relnamespace = 'public'::regnamespace and relname in ('rooms','players','clues','events') order by relname" --output json` | `rooms`, `players`, `clues`, `events` 모두 `relrowsecurity: true`. |
 | 2026-12-18 | `npm run lint` | eslint finding 없음, exit 0. |
@@ -74,7 +78,7 @@
 
 ### 검증한 테스트 케이스 목록
 
-**Positive (19)**
+**Positive (22)**
 
 1. rooms: 방 멤버는 자기 방을 SELECT할 수 있다.
 2. players: 같은 방 멤버는 서로의 players 행을 SELECT할 수 있다.
@@ -84,7 +88,7 @@
 6. clues: `share_clue`는 이미 공유된 단서에 대해 idempotent하다 (`shared_at`/`shared_by` 유지).
 7. clues: 최초 `share_clue` 성공 시 `clue_shared` event가 `payload={"clue_id":...}`로 추가되고 제목/본문은 포함되지 않는다.
 8. clues: 공유된 단서는 다른 역할의 같은 방 멤버에게도 SELECT된다.
-9. events: 멤버는 `submit_command`로 이벤트를 추가할 수 있고 `actor_role`은 요청 payload가 아니라 players.role에서 파생된다.
+9. events: 멤버는 `submit_drill_command`로 이벤트를 추가할 수 있고 `actor_role`은 요청 payload가 아니라 players.role에서 파생된다.
 10. events: 서로 다른 actor_role의 명령은 `seq`가 순차 증가하고 `scale`의 `replicas` payload가 허용된다.
 11. events: 같은 `p_idempotency_key` 재전송은 새 event 없이 기존 event를 반환한다.
 12. events: 동시 명령 6개가 방 행 잠금으로 직렬화되어 seq가 중복 없이 연속되고 `state_version`이 정확히 증가한다.
@@ -93,10 +97,13 @@
 15. solo room: `run_solo_bot_script`는 5초 시점에 A1/I1을 공유하고 재호출해도 event를 중복 기록하지 않는다.
 16. team room: `create_room`은 6자리 코드, `waiting`, `time_scale=1`, 생성자 역할, v3 8개 숨김 단서를 시드한다.
 17. team room: 세 번째 `join_room`이 방을 `running`으로 전환하고 `revealed_at`을 시작 시점 기준으로 계산하며 각자 본인 역할의 공개 단서만 본다.
-18. scenario v3: Support 세션의 I2 격리 조회는 0행이고 종료 후 멤버만 전체 단서 debrief를 볼 수 있다(outsider는 0행).
+18. scenario v3: 서버 격리 증명이 I2=0/S1=1 양성 대조를 기록하고, solo 60초 미만 finish를 거부하며, 종료 시 timeout event 기록 후 멤버만 debrief를 본다(outsider 0행).
 19. scenario v3: `submit_drill_command` rollback은 이벤트를 기록하고 방을 `ended`/`RESOLVED`로 전환한다.
+20. scenario v3: 23초 이후 S2 공유는 scale을 취소하고 `v_now+5s` rollback을 예약하며 auto rollback actor는 `app`이다.
+21. scenario v3: manual_command에서도 봇 공유/반응/격리 증명이 동작하고 수동 restart 재발 키가 고유하다.
+22. scenario v3: 3인 방 restart 재발이 `run_team_drill_timers`로 두 번 고유 키로 처리된다.
 
-**Negative (22)**
+**Negative (25)**
 
 1. rooms: 다른 방의 outsider는 해당 방을 SELECT할 수 없다 (`[]`).
 2. players: outsider는 다른 방 players를 SELECT할 수 없다 (`[]`).
@@ -106,20 +113,23 @@
 6. clues: `share_clue`는 다른 역할의 미공유 단서를 거부한다.
 7. clues: `share_clue`는 아직 공개되지 않은 자기 역할 단서를 거부한다.
 8. clues: 직접 UPDATE로 `shared_at`/`shared_by`를 위조할 수 없다.
-9. events: `rooms.status`가 `running`이 아니면 `submit_command`를 거부한다.
+9. events: `rooms.status`가 `running`이 아니면 `submit_drill_command`를 거부한다.
 10. events: 허용되지 않은 command type은 거부된다.
-11. events: 비멤버 및 anon은 `submit_command`를 호출할 수 없다.
+11. events: 비멤버 및 anon은 `submit_drill_command`를 호출할 수 없다.
 12. events: JSON object가 아닌 payload는 거부된다.
 13. events: command별 payload 허용 키를 위반하거나 `actor_role`을 payload로 위조하려는 요청은 거부된다.
 14. events: outsider는 다른 방 events를 SELECT할 수 없다 (`[]`).
 15. events: 클라이언트의 직접 events INSERT/UPDATE/DELETE는 거부된다.
 16. defense in depth: admin/service_role 경로에서도 trigger가 players.role 변경, clues 공유 필드 위조, events UPDATE를 차단한다.
 17. solo room: `create_solo_room`은 다른 사용자 id 또는 signed-out 호출을 거부한다.
-18. solo room: `run_solo_bot_shares`는 outsider 및 anon 호출을 거부한다.
-19. solo room: `run_solo_bot_shares`는 solo가 아닌 방 호출을 거부한다.
+18. solo room: `run_solo_bot_script`는 outsider 및 anon 호출을 거부한다.
+19. solo room: `run_solo_bot_script`는 solo가 아닌 방 호출을 거부한다.
 20. team room: `join_room`은 중복 역할과 잘못된 방 코드를 거부한다.
 21. team room: waiting 상태의 방 단서는 멤버에게도 0행으로 보인다.
 22. team room: `join_room`은 이미 가득 차 `running`인 방 참가를 거부한다.
+23. clues: `share_clue`는 `rooms.status`가 `running`이 아니면 거부한다.
+24. scenario v3: `finish_drill`은 team 480초 미만 종료를 거부한다.
+25. scenario v3: 레거시 `run_solo_bot_shares`와 `submit_command` RPC 호출이 거부된다.
 
 ### 솔로/3인 모드 UI 로컬 E2E
 
@@ -132,7 +142,9 @@
 | 2026-12-18 | Playwright headless Chromium으로 3인 모드 변경 후 솔로 1판 회귀 실행 | 솔로 60초 드릴 전체 흐름과 결과/RLS 증명 `0 rows` 재확인, console/page error 없음. |
 | 2026-12-18 | Playwright headless Chromium으로 시나리오 v3 솔로 3경로 실행 (일회성 `/tmp/opencode/v3-solo-check.mjs`) | ① S1 빠른 공유 후 사용자 Rollback → 결과 제목 `The PDF That Broke Checkout`, 지연 메인 `Shared within 2 seconds`, 뱃지 없음, scale 비유 없음. ② S2만 공유 → App Noted/Wait 후 자동 Rollback, `Not shared before the drill ended.`, S1 미공유 rollback 뱃지 표시. ③ 미공유 → 25초 scale/26초 I3/30초 A2/35초 restart/43초 재발/60초 TIMEOUT, scale 비유 추가, 뱃지 없음. 세 경로 모두 접힌 단서 표·CPU 문구·격리 증명 표·`0 rows` 확인, S1 경로 390px 가로 overflow 없음, console/page error 없음. |
 | 2026-12-18 | Playwright headless Chromium 3개 격리 browser context로 시나리오 v3 3인 시드 smoke 실행 (일회성 `/tmp/opencode/v3-team-check.mjs`) | 3인 방 생성/참가 후 infra 화면에 `I1`, app 화면에 `A1`, support 화면에는 시작 시 공개 단서 없음(추후 S1/S2) 확인. app이 A1을 공유하자 infra/support 화면에 `A1` 표시, console/page error 없음. |
-| 2026-12-18 | `aws amplifygen3 local backend user delete --email <ui-test-email> --yes` 및 테스트 방 삭제 후 DB count 재확인 | v3 UI E2E 테스트 사용자/방 정리 후 `rooms=0, players=0, clues=0, events=0, auth_users=0`. |
+| 2026-12-18 | Playwright headless Chromium으로 리뷰 수정 후 솔로 5경로 완주 실행 (일회성 `/tmp/opencode/review-fixes-check.mjs`) | ① S1 빠른 공유/Rollback, ② S2만 공유/자동 Rollback, ③ 미공유/TIMEOUT, ④ 수동 Restart 후 재발 메시지/60초 TIMEOUT, ⑤ 23초 이후 S2 늦은 공유→scale 취소/`Rollback in Xs`/자동 Rollback까지 완주. 결과 화면에서 구버전 RLS 증명 패널 제거, Database isolation test 표에 I2(0)와 S1 양성 대조(1) 행 표시 확인. S1 경로 390px 가로 overflow 없음, console/page error 없음. |
+| 2026-12-18 | Playwright 3개 격리 browser context로 3인 역할 문구 smoke 실행 | infra/app/support 화면에서 각각 `As infra/app/support, you approve the team's action.` 문구 확인. |
+| 2026-12-18 | `aws amplifygen3 local backend user delete --email <ui-test-email> --yes` 및 테스트 방 삭제 후 DB count 재확인 | 리뷰 수정 UI E2E 테스트 사용자/방 정리 후 `rooms=0, players=0, clues=0, events=0, auth_users=0`. |
 | 2026-12-18 | `aws amplifygen3 local stop` / `aws amplifygen3 local status` | frontend dev server 중지, `local: exited`, `services: not running`, `mail: not running`. |
 
 ## 3. 실행하지 않았거나 검증하지 않은 것

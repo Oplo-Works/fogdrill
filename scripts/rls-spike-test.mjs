@@ -64,7 +64,7 @@ let keyCounter = 0
 const commandKey = (label) => `${label}-${++keyCounter}-${suffix}`
 
 function commandRpc(user, roomId, type, payload = {}, idempotencyKey = commandKey(type)) {
-  return user.client.rpc('submit_command', {
+  return user.client.rpc('submit_drill_command', {
     p_room_id: roomId,
     p_type: type,
     p_idempotency_key: idempotencyKey,
@@ -292,10 +292,25 @@ testCase('negative', 'clues: direct shared_at/shared_by update is refused', asyn
   if (c?.shared_at !== null || c?.shared_by !== null) throw new Error(`app-private forged -> ${JSON.stringify(c)}`)
 })
 
+testCase('negative', 'clues: share_clue requires rooms.status = running', async () => {
+  await ok(admin.from('rooms').update({ status: 'lobby' }).eq('id', clue.roomId).select('id'), 'admin room pause for share')
+  try {
+    await expectError(
+      userClients.a.client.rpc('share_clue', { p_clue_id: clue.infraNow }),
+      'A share_clue while lobby',
+    )
+  } finally {
+    await ok(admin.from('rooms').update({ status: 'running' }).eq('id', clue.roomId).select('id'), 'admin room resume after share')
+  }
+  const data = await ok(admin.from('clues').select('shared_at,shared_by').eq('id', clue.infraNow), 'admin infra-now after lobby share')
+  const c = row(data)
+  if (c?.shared_at !== null || c?.shared_by !== null) throw new Error(`infra-now shared while lobby -> ${JSON.stringify(c)}`)
+})
+
 testCase('positive', 'events: a member submits a command and actor_role comes from players', async () => {
   const data = await ok(
     commandRpc(userClients.a, clue.roomId, 'restart', {}, commandKey('restart-a')),
-    'A submit_command restart',
+    'A submit_drill_command restart',
   )
   const ev = row(data)
   if (Number(ev?.seq) !== 2 || ev?.type !== 'restart' || ev?.actor_role !== 'infra') {
@@ -310,11 +325,11 @@ testCase('positive', 'events: a member submits a command and actor_role comes fr
 testCase('positive', 'events: seq increases across different actor roles', async () => {
   const b = row(await ok(
     commandRpc(userClients.b, clue.roomId, 'rollback', {}, commandKey('rollback-b')),
-    'B submit_command rollback',
+    'B submit_drill_command rollback',
   ))
   const c = row(await ok(
     commandRpc(userClients.c, clue.roomId, 'scale', { replicas: 2 }, commandKey('scale-c')),
-    'C submit_command scale',
+    'C submit_drill_command scale',
   ))
   if (Number(b?.seq) !== 3 || b?.actor_role !== 'app') throw new Error(`B event -> ${JSON.stringify(b)}`)
   if (Number(c?.seq) !== 4 || c?.actor_role !== 'support') throw new Error(`C event -> ${JSON.stringify(c)}`)
@@ -360,7 +375,7 @@ testCase('positive', 'events: concurrent commands are serialized by the room loc
   }
 })
 
-testCase('negative', 'events: submit_command requires rooms.status = running', async () => {
+testCase('negative', 'events: submit_drill_command requires rooms.status = running', async () => {
   await ok(admin.from('rooms').update({ status: 'lobby' }).eq('id', clue.roomId).select('id'), 'admin room pause')
   try {
     await expectError(
@@ -382,19 +397,19 @@ testCase('negative', 'events: invalid command type is refused', async () => {
   if ((await eventSeqList(admin, clue.roomId)).length !== 11) throw new Error('event was inserted')
 })
 
-testCase('negative', 'events: non-member and anon submit_command are refused', async () => {
+testCase('negative', 'events: non-member and anon submit_drill_command are refused', async () => {
   await expectError(
     commandRpc(userClients.d, clue.roomId, 'restart', {}, commandKey('nonmember')),
-    'D submit_command',
+    'D submit_drill_command',
   )
   await expectError(
-    anon.rpc('submit_command', {
+    anon.rpc('submit_drill_command', {
       p_room_id: clue.roomId,
       p_type: 'restart',
       p_idempotency_key: commandKey('anon'),
       p_payload: {},
     }),
-    'anon submit_command',
+    'anon submit_drill_command',
   )
   if ((await eventSeqList(admin, clue.roomId)).length !== 11) throw new Error('event was inserted')
 })
@@ -578,21 +593,21 @@ testCase('positive', 'solo room: run_solo_bot_script shares A1/I1 and is idempot
   expectSet(await visibleClueTitles(userClients.e, clue.soloRoomId), ['I1', 'A1'], 'E after early bot shares')
 })
 
-testCase('negative', 'solo room: run_solo_bot_shares rejects outsiders and anon', async () => {
+testCase('negative', 'solo room: run_solo_bot_script rejects outsiders and anon', async () => {
   await expectError(
-    userClients.d.client.rpc('run_solo_bot_shares', { p_room_id: clue.soloRoomId }),
-    'D run_solo_bot_shares',
+    userClients.d.client.rpc('run_solo_bot_script', { p_room_id: clue.soloRoomId }),
+    'D run_solo_bot_script',
   )
   await expectError(
-    anon.rpc('run_solo_bot_shares', { p_room_id: clue.soloRoomId }),
-    'anon run_solo_bot_shares',
+    anon.rpc('run_solo_bot_script', { p_room_id: clue.soloRoomId }),
+    'anon run_solo_bot_script',
   )
 })
 
-testCase('negative', 'solo room: run_solo_bot_shares rejects non-solo rooms', async () => {
+testCase('negative', 'solo room: run_solo_bot_script rejects non-solo rooms', async () => {
   await expectError(
-    userClients.a.client.rpc('run_solo_bot_shares', { p_room_id: clue.roomId }),
-    'A run_solo_bot_shares non-solo',
+    userClients.a.client.rpc('run_solo_bot_script', { p_room_id: clue.roomId }),
+    'A run_solo_bot_script non-solo',
   )
 })
 
@@ -722,29 +737,40 @@ testCase('negative', 'team room: join_room rejects a full/running room', async (
   )
 })
 
-testCase('positive', 'scenario v3: Support isolation proof is 0 rows and debrief unlocks only for members after end', async () => {
+testCase('positive', 'scenario v3: server isolation proof counts I2=0 and S1=1, finish rejects early, timeout event is recorded', async () => {
   await ok(
-    admin.from('rooms').update({ started_at: new Date(Date.now() - 13_000).toISOString() }).eq('id', clue.soloRoomId).select('id'),
-    'admin solo room rewind 13s',
+    admin.from('rooms').update({
+      started_at: new Date(Date.now() - 13_000).toISOString(),
+      manual_command: true,
+    }).eq('id', clue.soloRoomId).select('id'),
+    'admin solo room rewind 13s manual',
   )
   await ok(
-    admin.from('clues').update({ revealed_at: new Date(Date.now() - 1_000).toISOString() }).eq('room_id', clue.soloRoomId).eq('title', 'I2').select('id'),
-    'admin I2 reveal',
+    admin.from('clues').update({ revealed_at: new Date(Date.now() - 1_000).toISOString() }).eq('room_id', clue.soloRoomId).in('title', ['I2', 'S1']).select('id'),
+    'admin I2 and S1 reveal',
   )
-
-  const proof = await ok(
-    userClients.e.client.rpc('solo_isolation_proof', { p_room_id: clue.soloRoomId }),
-    'E solo_isolation_proof',
-  )
-  if (Number(proof) !== 0) throw new Error(`Support I2 isolation proof -> ${proof}`)
 
   const recorded = row(await ok(
-    userClients.e.client.rpc('record_solo_isolation_proof', { p_room_id: clue.soloRoomId, p_rows: 0 }),
+    userClients.e.client.rpc('record_solo_isolation_proof', { p_room_id: clue.soloRoomId }),
     'E record_solo_isolation_proof',
   ))
-  if (recorded?.type !== 'isolation_proof' || Number(recorded?.payload?.rows) !== 0) {
-    throw new Error(`isolation proof event -> ${JSON.stringify(recorded)}`)
+  if (recorded?.type !== 'isolation_proof') throw new Error(`isolation proof event -> ${JSON.stringify(recorded)}`)
+  if (Number(recorded.payload?.rows) !== 0 || Number(recorded.payload?.positive_control_rows) !== 1) {
+    throw new Error(`isolation proof payload -> ${JSON.stringify(recorded.payload)}`)
   }
+  if (recorded.payload?.positive_control_clue_key !== 'S1') {
+    throw new Error(`isolation positive control key -> ${JSON.stringify(recorded.payload)}`)
+  }
+
+  await expectError(
+    userClients.e.client.rpc('finish_drill', { p_room_id: clue.soloRoomId }),
+    'E finish_drill before 60s',
+  )
+
+  await ok(
+    admin.from('rooms').update({ started_at: new Date(Date.now() - 61_000).toISOString() }).eq('id', clue.soloRoomId).select('id'),
+    'admin solo room rewind 61s',
+  )
 
   const finished = row(await ok(
     userClients.e.client.rpc('finish_drill', { p_room_id: clue.soloRoomId }),
@@ -753,10 +779,222 @@ testCase('positive', 'scenario v3: Support isolation proof is 0 rows and debrief
   if (finished?.status !== 'ended' || !finished?.ended_at) {
     throw new Error(`finished solo room -> ${JSON.stringify(finished)}`)
   }
+  const timeoutEvents = (await eventSeqList(admin, clue.soloRoomId)).filter((e) => e.type === 'timeout')
+  if (timeoutEvents.length !== 1) throw new Error(`timeout event count -> ${timeoutEvents.length}`)
 
   const debriefTitles = await visibleClueTitles(userClients.e, clue.soloRoomId)
   expectSet(debriefTitles, ['I1', 'I2', 'I3', 'A1', 'A2', 'A3', 'S1', 'S2'], 'E debrief clues')
   expectSet(await visibleClueTitles(userClients.d, clue.soloRoomId), [], 'D outsider debrief clues')
+})
+
+testCase('negative', 'scenario v3: finish_drill rejects team before 480s', async () => {
+  await expectError(
+    userClients.a.client.rpc('finish_drill', { p_room_id: clue.teamRoomId }),
+    'A finish_drill team before 480s',
+  )
+  const room = row(await ok(
+    admin.from('rooms').select('status').eq('id', clue.teamRoomId),
+    'admin team status after early finish',
+  ))
+  if (room?.status !== 'running') throw new Error(`team room status -> ${JSON.stringify(room)}`)
+})
+
+testCase('negative', 'scenario v3: legacy run_solo_bot_shares and submit_command RPCs are dropped', async () => {
+  await expectError(
+    userClients.e.client.rpc('run_solo_bot_shares', { p_room_id: clue.soloRoomId }),
+    'legacy run_solo_bot_shares',
+  )
+  await expectError(
+    userClients.e.client.rpc('submit_command', {
+      p_room_id: clue.soloRoomId,
+      p_type: 'restart',
+      p_idempotency_key: `legacy-${suffix}`,
+      p_payload: {},
+    }),
+    'legacy submit_command',
+  )
+})
+
+testCase('positive', 'scenario v3: late S2 share cancels scale, schedules rollback in 5s, auto rollback actor is app', async () => {
+  const room = row(await ok(
+    userClients.e.client.rpc('create_solo_room', { p_user_id: userClients.e.id }),
+    'E create_solo_room for late S2',
+  ))
+  if (!room?.id) throw new Error(`late S2 room -> ${JSON.stringify(room)}`)
+  roomIds.push(room.id)
+  const roomId = Number(room.id)
+
+  await ok(
+    admin.from('rooms').update({ started_at: new Date(Date.now() - 19_000).toISOString() }).eq('id', room.id).select('id'),
+    'admin late S2 room rewind',
+  )
+  const s2 = row(await ok(
+    admin.from('clues').select('id').eq('room_id', room.id).eq('title', 'S2'),
+    'admin late S2 clue select',
+  ))
+  await ok(
+    admin.from('clues').update({ revealed_at: new Date(Date.now() - 1_000).toISOString() }).eq('id', s2.id).select('id'),
+    'admin late S2 reveal',
+  )
+  await ok(
+    userClients.e.client.rpc('share_clue', { p_clue_id: s2.id }),
+    'E late S2 share',
+  )
+  await ok(
+    userClients.e.client.rpc('run_solo_bot_script', { p_room_id: roomId }),
+    'E late S2 bot script',
+  )
+
+  const state = row(await ok(
+    admin.from('rooms').select('scale_due_at,rollback_due_at,status,scenario_state').eq('id', room.id),
+    'admin late S2 state',
+  ))
+  if (state?.scale_due_at !== null) throw new Error(`late S2 scale_due_at -> ${JSON.stringify(state)}`)
+  const dueMs = new Date(state.rollback_due_at).getTime() - Date.now()
+  if (!(dueMs > 3000 && dueMs <= 6000)) throw new Error(`late S2 rollback_due_ms -> ${dueMs}`)
+  if (!(await eventSeqList(admin, roomId)).some((e) => e.type === 'scale_canceled')) {
+    throw new Error('late S2 did not record scale_canceled')
+  }
+
+  await ok(
+    admin.from('rooms').update({ rollback_due_at: new Date(Date.now() - 1_000).toISOString() }).eq('id', room.id).select('id'),
+    'admin late S2 force rollback due',
+  )
+  await ok(
+    userClients.e.client.rpc('run_solo_bot_script', { p_room_id: roomId }),
+    'E late S2 auto rollback',
+  )
+  const rollback = (await eventSeqList(admin, roomId)).find((e) => e.type === 'rollback')
+  if (rollback?.actor_role !== 'app') throw new Error(`auto rollback actor -> ${JSON.stringify(rollback)}`)
+  const ended = row(await ok(
+    admin.from('rooms').select('status,scenario_state').eq('id', room.id),
+    'admin late S2 ended',
+  ))
+  if (ended?.status !== 'ended' || ended?.scenario_state !== 'RESOLVED') {
+    throw new Error(`late S2 ended -> ${JSON.stringify(ended)}`)
+  }
+})
+
+testCase('positive', 'scenario v3: manual_command keeps bot shares/reactions/proof and manual restart recurrences use unique keys', async () => {
+  const room = row(await ok(
+    userClients.e.client.rpc('create_solo_room', { p_user_id: userClients.e.id }),
+    'E create_solo_room for manual path',
+  ))
+  if (!room?.id) throw new Error(`manual room -> ${JSON.stringify(room)}`)
+  roomIds.push(room.id)
+  const roomId = Number(room.id)
+
+  await ok(
+    admin.from('rooms').update({
+      started_at: new Date(Date.now() - 5_000).toISOString(),
+      manual_command: true,
+    }).eq('id', room.id).select('id'),
+    'admin manual room rewind',
+  )
+  await ok(
+    userClients.e.client.rpc('run_solo_bot_script', { p_room_id: roomId }),
+    'E manual bot shares',
+  )
+  const sharedTitles = rows(await ok(
+    admin.from('clues').select('title,shared_at').eq('room_id', room.id).not('shared_at', 'is', null),
+    'admin manual shared clues',
+  )).map((c) => c.title)
+  expectSet(sharedTitles, ['A1', 'I1'], 'manual early bot shares')
+
+  const s1 = row(await ok(
+    admin.from('clues').select('id').eq('room_id', room.id).eq('title', 'S1'),
+    'admin manual S1 select',
+  ))
+  await ok(
+    admin.from('clues').update({ revealed_at: new Date(Date.now() - 1_000).toISOString() }).eq('id', s1.id).select('id'),
+    'admin manual S1 reveal',
+  )
+  await ok(
+    userClients.e.client.rpc('share_clue', { p_clue_id: s1.id }),
+    'E manual S1 share',
+  )
+  await new Promise((resolve) => setTimeout(resolve, 1200))
+  await ok(
+    admin.from('rooms').update({ started_at: new Date(Date.now() - 27_000).toISOString() }).eq('id', room.id).select('id'),
+    'admin manual room rewind 27s',
+  )
+  await ok(
+    userClients.e.client.rpc('run_solo_bot_script', { p_room_id: roomId }),
+    'E manual S1 reaction',
+  )
+  const reactionEvents = await eventSeqList(admin, roomId)
+  if (!reactionEvents.some((e) => e.type === 'bot_message' && String(e.payload?.text ?? '').includes('That connects the checkout failures'))) {
+    throw new Error('manual S1 reaction message missing')
+  }
+  if (!reactionEvents.some((e) => e.type === 'bot_message' && String(e.payload?.text ?? '').includes('Rollback recommended'))) {
+    throw new Error('manual A3 reaction message missing')
+  }
+  const stateAfterReaction = row(await ok(
+    admin.from('rooms').select('rollback_due_at').eq('id', room.id),
+    'admin manual rollback_due_at',
+  ))
+  if (stateAfterReaction?.rollback_due_at !== null) throw new Error('manual command scheduled auto rollback')
+
+  const proof = row(await ok(
+    userClients.e.client.rpc('record_solo_isolation_proof', { p_room_id: roomId }),
+    'E manual isolation proof',
+  ))
+  if (proof?.type !== 'isolation_proof' || Number(proof.payload?.rows) !== 0 || Number(proof.payload?.positive_control_rows) !== 1) {
+    throw new Error(`manual isolation proof -> ${JSON.stringify(proof)}`)
+  }
+
+  for (const index of [1, 2]) {
+    await ok(
+      userClients.e.client.rpc('submit_drill_command', {
+        p_room_id: roomId,
+        p_type: 'restart',
+        p_idempotency_key: `manual-restart-${index}-${suffix}`,
+        p_payload: {},
+      }),
+      `E manual restart ${index}`,
+    )
+    await ok(
+      admin.from('rooms').update({ restart_due_at: new Date(Date.now() - 1_000).toISOString() }).eq('id', room.id).select('id'),
+      `admin force restart recurrence ${index}`,
+    )
+    await ok(
+      userClients.e.client.rpc('run_solo_bot_script', { p_room_id: roomId }),
+      `E manual restart recurrence ${index}`,
+    )
+  }
+  const restartEvents = await eventSeqList(admin, roomId)
+  const recurrences = restartEvents.filter((e) => e.type === 'recurrence')
+  const restartMessages = restartEvents.filter((e) => e.type === 'bot_message' && String(e.payload?.text ?? '').startsWith('Errors back.'))
+  if (recurrences.length !== 2 || restartMessages.length !== 2) {
+    throw new Error(`manual restart recurrence counts -> ${recurrences.length}/${restartMessages.length}`)
+  }
+  expectSet(recurrences.map((e) => e.idempotency_key), [`script:restart_recurrence:1`, `script:restart_recurrence:2`], 'manual recurrence keys')
+})
+
+testCase('positive', 'scenario v3: team restart recurrence is processed twice with unique keys', async () => {
+  for (const index of [1, 2]) {
+    await ok(
+      userClients.a.client.rpc('submit_drill_command', {
+        p_room_id: clue.teamRoomId,
+        p_type: 'restart',
+        p_idempotency_key: `team-restart-${index}-${suffix}`,
+        p_payload: {},
+      }),
+      `A team restart ${index}`,
+    )
+    await ok(
+      admin.from('rooms').update({ restart_due_at: new Date(Date.now() - 1_000).toISOString() }).eq('id', clue.teamRoomId).select('id'),
+      `admin force team recurrence ${index}`,
+    )
+    await ok(
+      userClients.a.client.rpc('run_team_drill_timers', { p_room_id: clue.teamRoomId }),
+      `A team timer recurrence ${index}`,
+    )
+  }
+  const events = await eventSeqList(admin, clue.teamRoomId)
+  const recurrences = events.filter((e) => e.type === 'recurrence')
+  if (recurrences.length !== 2) throw new Error(`team recurrence count -> ${recurrences.length}`)
+  expectSet(recurrences.map((e) => e.idempotency_key), ['script:restart_recurrence:1', 'script:restart_recurrence:2'], 'team recurrence keys')
 })
 
 testCase('positive', 'scenario v3: submit_drill_command records rollback and ends the room', async () => {

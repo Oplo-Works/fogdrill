@@ -71,6 +71,8 @@ type EventRow = {
     text?: string;
     rows?: number;
     clue_key?: string;
+    positive_control_clue_key?: string;
+    positive_control_rows?: number;
     state?: string;
     execute_at_seconds?: number;
   } | null;
@@ -79,12 +81,6 @@ type EventRow = {
 
 type EventLog = Omit<EventRow, "seq"> & { seq: number };
 
-type ProofState = {
-  count: number;
-  checkedAt: string;
-  rows: Array<{ id: number | string; role: string; title: string }>;
-};
-
 type LastCommand = {
   type: CommandType;
   key: string;
@@ -92,6 +88,7 @@ type LastCommand = {
 
 const SOLO_DRILL_SECONDS = 60;
 const TEAM_DRILL_SECONDS = 480;
+const SOLO_POLL_INTERVAL_MS = 500;
 const POLL_INTERVAL_MS = 1500;
 const ROLES: Role[] = ["infra", "app", "support"];
 const ROLE_ORDER: Record<Role, number> = { infra: 0, app: 1, support: 2 };
@@ -199,6 +196,7 @@ function eventLabel(event: EventLog): string {
 function clueShareStatus(
   clue: Clue | undefined,
   endedAt: string | null,
+  scaleExecuted: boolean,
 ): string {
   if (!clue || !clue.revealed_at) return "Not yet available";
   const revealMs = new Date(clue.revealed_at).getTime();
@@ -210,7 +208,11 @@ function clueShareStatus(
     (new Date(clue.shared_at).getTime() - revealMs) / 1000,
   );
   if (delay < 0.05) return "0s — Shared immediately";
-  if (delay <= 2) return "Shared within 2 seconds. The scale-up never ran.";
+  if (delay <= 2) {
+    return clue.title === "S1" && !scaleExecuted
+      ? "Shared within 2 seconds. The scale-up never ran."
+      : "Shared within 2 seconds.";
+  }
   return `${delay.toFixed(1)}s — Information-sharing delay`;
 }
 
@@ -268,7 +270,7 @@ function eventDescription(
     return `${actor}: 장애 재발 (${event.payload?.state ?? "SCALED_WORSE"})`;
   }
   if (event.type === "isolation_proof") {
-    return `Support: ${event.payload?.clue_key ?? "I2"} 격리 증명 — ${event.payload?.rows ?? 0} rows`;
+    return `Support: ${event.payload?.clue_key ?? "I2"} 격리 증명 — ${event.payload?.rows ?? 0} rows · ${event.payload?.positive_control_clue_key ?? "S1"} 양성 대조 ${event.payload?.positive_control_rows ?? 0} rows`;
   }
   if (event.type === "timeout") return "TIMEOUT";
   return `${actor}: ${event.type}`;
@@ -298,8 +300,6 @@ export default function SoloDrill() {
   const [sharingId, setSharingId] = useState<number | null>(null);
   const [commandBusy, setCommandBusy] = useState<CommandType | null>(null);
   const [lastCommand, setLastCommand] = useState<LastCommand | null>(null);
-  const [proof, setProof] = useState<ProofState | null>(null);
-  const [proofBusy, setProofBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -336,15 +336,17 @@ export default function SoloDrill() {
     };
   }, []);
 
-  const loadRoomData = useCallback(async (roomId: number, runBots: boolean) => {
-    const backend = getBackend();
+  const loadRoomData = useCallback(
+    async (roomId: number, runTimers: boolean, mode: DrillMode) => {
+      const backend = getBackend();
 
-    if (runBots) {
-      const botResult = await backend.rpc("run_solo_bot_script", {
-        p_room_id: roomId,
-      });
-      if (botResult.error) throw new Error(errorMessage(botResult.error));
-    }
+      if (runTimers) {
+        const timerResult = await backend.rpc(
+          mode === "solo" ? "run_solo_bot_script" : "run_team_drill_timers",
+          { p_room_id: roomId },
+        );
+        if (timerResult.error) throw new Error(errorMessage(timerResult.error));
+      }
 
     const [roomResult, playersResult, cluesResult, eventsResult] =
       await Promise.all([
@@ -387,24 +389,18 @@ export default function SoloDrill() {
     }));
 
     if (
-      runBots &&
+      runTimers &&
+      mode === "solo" &&
       normalizedRoom?.scenario_id === "solo" &&
       normalizedRoom.status === "running" &&
       normalizedRoom.started_at &&
-      !normalizedRoom.manual_command &&
       normalizedRoom.scenario_state !== "RESOLVED" &&
       normalizedRoom.scenario_state !== "TIMEOUT" &&
       Date.now() - new Date(normalizedRoom.started_at).getTime() >= 12_200 &&
       !eventRows.some((event) => event.type === "isolation_proof")
     ) {
-      const proofResult = await backend.rpc("solo_isolation_proof", {
-        p_room_id: roomId,
-      });
-      if (proofResult.error) throw new Error(errorMessage(proofResult.error));
-      const rows = Number(proofResult.data ?? 0);
       const recordResult = await backend.rpc("record_solo_isolation_proof", {
         p_room_id: roomId,
-        p_rows: rows,
       });
       if (recordResult.error) throw new Error(errorMessage(recordResult.error));
       const refreshedEvents = await backend
@@ -445,7 +441,8 @@ export default function SoloDrill() {
       try {
         const latestRoom = await loadRoomData(
           roomId,
-          phase === "drill" && drillMode === "solo",
+          phase === "drill",
+          drillMode,
         );
         if (
           !cancelled &&
@@ -468,9 +465,11 @@ export default function SoloDrill() {
     }
 
     void poll();
+    const intervalMs =
+      drillMode === "solo" ? SOLO_POLL_INTERVAL_MS : POLL_INTERVAL_MS;
     const timer = window.setInterval(() => {
       void poll();
-    }, POLL_INTERVAL_MS);
+    }, intervalMs);
 
     return () => {
       cancelled = true;
@@ -507,19 +506,31 @@ export default function SoloDrill() {
       if (cancelled) return;
       try {
         const backend = getBackend();
-        if (drillMode === "solo") {
-          const botResult = await backend.rpc("run_solo_bot_script", {
+        const timerResult = await backend.rpc(
+          drillMode === "solo"
+            ? "run_solo_bot_script"
+            : "run_team_drill_timers",
+          { p_room_id: roomId },
+        );
+        if (timerResult.error) throw new Error(errorMessage(timerResult.error));
+
+        let finishError: unknown = null;
+        for (let attempt = 0; attempt < 8; attempt += 1) {
+          const finishResult = await backend.rpc("finish_drill", {
             p_room_id: roomId,
           });
-          if (botResult.error) throw new Error(errorMessage(botResult.error));
+          if (!finishResult.error) {
+            finishError = null;
+            break;
+          }
+          finishError = finishResult.error;
+          const code = (finishResult.error as { code?: string }).code;
+          if (code !== "55000") break;
+          await new Promise((resolve) => window.setTimeout(resolve, 250));
         }
-        const finishResult = await backend.rpc("finish_drill", {
-          p_room_id: roomId,
-        });
-        if (finishResult.error) {
-          throw new Error(errorMessage(finishResult.error));
-        }
-        await loadRoomData(roomId, false);
+        if (finishError) throw new Error(errorMessage(finishError));
+
+        await loadRoomData(roomId, false, drillMode);
       } catch (resultError) {
         if (!cancelled) setError(errorMessage(resultError));
       }
@@ -528,7 +539,7 @@ export default function SoloDrill() {
     void refreshResult();
     const timer = window.setTimeout(() => {
       void refreshResult();
-    }, POLL_INTERVAL_MS);
+    }, drillMode === "solo" ? SOLO_POLL_INTERVAL_MS : POLL_INTERVAL_MS);
 
     return () => {
       cancelled = true;
@@ -624,11 +635,10 @@ export default function SoloDrill() {
       setPlayers([]);
       setClues([]);
       setEvents([]);
-      setProof(null);
       setLastCommand(null);
       setRemaining(SOLO_DRILL_SECONDS);
       setPhase("drill");
-      await loadRoomData(nextRoom.id, false);
+      await loadRoomData(nextRoom.id, false, "solo");
     } catch (startError) {
       setError(errorMessage(startError));
     } finally {
@@ -659,11 +669,10 @@ export default function SoloDrill() {
       setPlayers([]);
       setClues([]);
       setEvents([]);
-      setProof(null);
       setLastCommand(null);
       setRemaining(TEAM_DRILL_SECONDS);
       setPhase(nextRoom.status === "running" ? "drill" : "waiting");
-      await loadRoomData(nextRoom.id, false);
+      await loadRoomData(nextRoom.id, false, "team");
     } catch (teamError) {
       setError(errorMessage(teamError));
     } finally {
@@ -695,11 +704,10 @@ export default function SoloDrill() {
       setPlayers([]);
       setClues([]);
       setEvents([]);
-      setProof(null);
       setLastCommand(null);
       setRemaining(TEAM_DRILL_SECONDS);
       setPhase(nextRoom.status === "running" ? "drill" : "waiting");
-      await loadRoomData(nextRoom.id, false);
+      await loadRoomData(nextRoom.id, false, "team");
     } catch (joinError) {
       setError(errorMessage(joinError));
     } finally {
@@ -726,7 +734,6 @@ export default function SoloDrill() {
     setClues([]);
     setEvents([]);
     setRemaining(SOLO_DRILL_SECONDS);
-    setProof(null);
     setLastCommand(null);
     setError(null);
     setNotice(null);
@@ -741,7 +748,7 @@ export default function SoloDrill() {
       const backend = getBackend();
       const result = await backend.rpc("share_clue", { p_clue_id: clueId });
       if (result.error) throw new Error(errorMessage(result.error));
-      await loadRoomData(activeRoomId, drillMode === "solo");
+      await loadRoomData(activeRoomId, true, drillMode);
     } catch (shareError) {
       setError(errorMessage(shareError));
     } finally {
@@ -767,42 +774,12 @@ export default function SoloDrill() {
       });
       if (result.error) throw new Error(errorMessage(result.error));
       setLastCommand({ type, key: idempotencyKey });
-      const latestRoom = await loadRoomData(activeRoomId, drillMode === "solo");
+      const latestRoom = await loadRoomData(activeRoomId, true, drillMode);
       if (latestRoom?.status === "ended") setPhase("result");
     } catch (commandError) {
       setError(errorMessage(commandError));
     } finally {
       setCommandBusy(null);
-    }
-  }
-
-  async function checkRlsProof() {
-    if (activeRoomId === null) return;
-    setProofBusy(true);
-    setError(null);
-
-    try {
-      const backend = getBackend();
-      const result = await backend
-        .from("clues")
-        .select("id,role,title")
-        .eq("room_id", activeRoomId)
-        .neq("role", myRole ?? "support")
-        .is("shared_at", null);
-      if (result.error) throw new Error(errorMessage(result.error));
-
-      const rows = asRows<{ id: number | string; role: string; title: string }>(
-        result.data,
-      );
-      setProof({
-        count: rows.length,
-        checkedAt: new Date().toLocaleTimeString("ko-KR"),
-        rows,
-      });
-    } catch (proofError) {
-      setError(errorMessage(proofError));
-    } finally {
-      setProofBusy(false);
     }
   }
 
@@ -1183,6 +1160,10 @@ export default function SoloDrill() {
 
         {phase === "drill" && room ? (
           <section className="space-y-4">
+            <div className="rounded-2xl border border-slate-200 bg-white px-4 py-3 text-xs font-semibold text-slate-700 sm:text-sm">
+              Friday Checkout Crisis · Checkout failure rate 34% · First report
+              2:06 PM
+            </div>
             <div className="grid gap-4 md:grid-cols-[1.15fr_0.85fr]">
               <div className="rounded-3xl bg-slate-900 p-5 text-white shadow-sm sm:p-6">
                 <p className="text-sm font-medium text-slate-300">남은 시간</p>
@@ -1205,8 +1186,14 @@ export default function SoloDrill() {
                   <span className="rounded-full bg-white/10 px-3 py-1 text-slate-200">
                     {room.time_scale}x clue clock
                   </span>
+                  {room.scenario_state !== "ACTIVE" ? (
+                    <span className="rounded-full bg-amber-400/20 px-3 py-1 text-amber-100">
+                      {room.scenario_state}
+                    </span>
+                  ) : null}
                 </div>
-                {room.scenario_state === "SCALED_WORSE" ? (
+                {room.scenario_state === "SCALED_WORSE" ||
+                room.scenario_state === "RESTART_DIP" ? (
                   <p className="mt-4 rounded-2xl bg-rose-500/20 px-4 py-3 text-sm text-rose-100">
                     {outcomeMessage(room.scenario_state)}
                   </p>
@@ -1215,7 +1202,7 @@ export default function SoloDrill() {
                 room.rollback_due_at &&
                 new Date(room.rollback_due_at).getTime() > nowMs ? (
                   <p className="mt-3 text-sm font-semibold text-amber-200">
-                    자동 Rollback까지{" "}
+                    Rollback in{" "}
                     {Math.max(
                       0,
                       Math.ceil(
@@ -1223,21 +1210,25 @@ export default function SoloDrill() {
                           1000,
                       ),
                     )}
-                    초
+                    s
                   </p>
                 ) : null}
                 {nowMs > 0 &&
                 room.scale_due_at &&
-                new Date(room.scale_due_at).getTime() > nowMs ? (
+                new Date(room.scale_due_at).getTime() > nowMs &&
+                !(
+                  room.rollback_due_at &&
+                  new Date(room.rollback_due_at).getTime() > nowMs
+                ) ? (
                   <p className="mt-2 text-xs text-slate-300">
-                    SCALE 실행까지{" "}
+                    Scale in{" "}
                     {Math.max(
                       0,
                       Math.ceil(
                         (new Date(room.scale_due_at).getTime() - nowMs) / 1000,
                       ),
                     )}
-                    초
+                    s
                   </p>
                 ) : null}
               </div>
@@ -1248,7 +1239,8 @@ export default function SoloDrill() {
                   각 제출마다 새 idempotency key를 생성합니다.
                 </p>
                 <p className="mt-3 text-xs font-semibold text-slate-700">
-                  As Support, you approve the team&apos;s action.
+                  As {drillMode === "solo" ? "Support" : (myRole ?? "...")}, you
+                  approve the team&apos;s action.
                 </p>
                 <div className="mt-3 grid gap-2 sm:grid-cols-3 md:grid-cols-1">
                   <button
@@ -1324,7 +1316,7 @@ export default function SoloDrill() {
                             {clue.role}
                           </span>
                           <span className="text-xs text-slate-500">
-                            공개 {clue.revealed_at ? new Date(clue.revealed_at).toLocaleTimeString("ko-KR") : "-"}
+                            공개 {clue.revealed_at ? new Date(clue.revealed_at).toLocaleTimeString("en-US") : "-"}
                           </span>
                         </div>
                         <h4 className="mt-3 font-semibold">{clue.title}</h4>
@@ -1466,7 +1458,7 @@ export default function SoloDrill() {
                               </p>
                             </div>
                             <time className="shrink-0 text-slate-500">
-                              {new Date(event.created_at).toLocaleTimeString("ko-KR")}
+                              {new Date(event.created_at).toLocaleTimeString("en-US")}
                             </time>
                           </div>
                         ))
@@ -1514,7 +1506,7 @@ export default function SoloDrill() {
                   Information-sharing delay
                 </p>
                 <p className="mt-2 text-2xl font-bold tracking-tight sm:text-3xl">
-                  {clueShareStatus(s1Clue, room.ended_at)}
+                  {clueShareStatus(s1Clue, room.ended_at, scaleExecuted)}
                 </p>
                 <p className="mt-2 text-xs text-slate-500">
                   Critical Support clue S1 · {room.code}
@@ -1549,7 +1541,7 @@ export default function SoloDrill() {
                           </p>
                         </div>
                         <time className="shrink-0 text-slate-500">
-                          {new Date(event.created_at).toLocaleTimeString("ko-KR")}
+                          {new Date(event.created_at).toLocaleTimeString("en-US")}
                         </time>
                       </div>
                     ))
@@ -1615,7 +1607,7 @@ export default function SoloDrill() {
                           ))}
                         </td>
                         <td className="py-3 text-xs font-medium text-slate-700">
-                          {clueShareStatus(clue, room.ended_at)}
+                          {clueShareStatus(clue, room.ended_at, scaleExecuted)}
                         </td>
                       </tr>
                     ))}
@@ -1631,25 +1623,41 @@ export default function SoloDrill() {
                 <h3 className="text-base font-semibold">Database isolation test</h3>
                 {isolationEvent ? (
                   <div className="mt-3 overflow-x-auto">
-                    <table className="w-full min-w-[520px] border-collapse text-left text-sm">
+                    <table className="w-full min-w-[560px] border-collapse text-left text-sm">
                       <thead>
                         <tr className="border-b border-slate-200 text-xs uppercase tracking-wide text-slate-500">
                           <th className="py-2 pr-3">Session</th>
                           <th className="py-2 pr-3">Clue</th>
+                          <th className="py-2 pr-3">Purpose</th>
                           <th className="py-2 pr-3">Rows returned</th>
                           <th className="py-2">Event</th>
                         </tr>
                       </thead>
                       <tbody>
-                        <tr>
+                        <tr className="border-b border-slate-100">
                           <td className="py-3 pr-3">Support</td>
                           <td className="py-3 pr-3">I2</td>
+                          <td className="py-3 pr-3">Isolation check</td>
                           <td className="py-3 pr-3 font-semibold">
                             {isolationEvent.payload?.rows ?? 0}
                           </td>
                           <td className="py-3 text-xs text-slate-500">
                             #{isolationEvent.seq} ·{" "}
-                            {new Date(isolationEvent.created_at).toLocaleTimeString("ko-KR")}
+                            {new Date(isolationEvent.created_at).toLocaleTimeString("en-US")}
+                          </td>
+                        </tr>
+                        <tr>
+                          <td className="py-3 pr-3">Support</td>
+                          <td className="py-3 pr-3">
+                            {isolationEvent.payload?.positive_control_clue_key ??
+                              "S1"}
+                          </td>
+                          <td className="py-3 pr-3">Positive control</td>
+                          <td className="py-3 pr-3 font-semibold">
+                            {isolationEvent.payload?.positive_control_rows ?? 0}
+                          </td>
+                          <td className="py-3 text-xs text-slate-500">
+                            #{isolationEvent.seq}
                           </td>
                         </tr>
                       </tbody>
@@ -1663,38 +1671,6 @@ export default function SoloDrill() {
                     격리 증명은 드릴 종료 전에 실행되지 않았습니다.
                   </p>
                 )}
-              </div>
-
-              <div className="mt-5">
-                <h3 className="text-base font-semibold">RLS 증명 패널</h3>
-                <p className="mt-1 text-sm leading-6 text-slate-600">
-                  같은 방의 다른 역할이 아직 공유하지 않은 단서를 Data API로
-                  조회합니다. RLS가 숨기면 0행이어야 합니다.
-                </p>
-                <button
-                  type="button"
-                  onClick={() => void checkRlsProof()}
-                  disabled={proofBusy}
-                  className={`${primaryButtonClass} mt-3 w-full sm:w-auto`}
-                >
-                  {proofBusy ? "조회 중..." : "다른 역할 미공유 단서 조회"}
-                </button>
-                {proof ? (
-                  <div
-                    className={`mt-3 rounded-2xl border px-4 py-3 text-sm ${
-                      proof.count === 0
-                        ? "border-emerald-200 bg-emerald-50 text-emerald-800"
-                        : "border-rose-200 bg-rose-50 text-rose-800"
-                    }`}
-                  >
-                    <p className="font-semibold">
-                      {proof.count} rows · {proof.checkedAt}
-                    </p>
-                    <p className="mt-1 text-xs opacity-80">
-                      query: role != {myRole ?? "support"} AND shared_at IS NULL
-                    </p>
-                  </div>
-                ) : null}
               </div>
             </details>
 
